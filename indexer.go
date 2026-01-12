@@ -571,7 +571,6 @@ func (bi *BackgroundIndexer) StartRefresh(since time.Time) (<-chan refreshProgre
 	// Reset progress
 	bi.progress.mu.Lock()
 	bi.progress.Indexed = 0
-	bi.progress.Total = -1 // Unknown for refresh
 	bi.progress.NewIssues = 0
 	bi.progress.UpdatedIssues = 0
 	bi.progress.IsComplete = false
@@ -592,6 +591,34 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 		bi.isRunning = false
 		bi.mu.Unlock()
 	}()
+
+	// First, get the total count of issues to be refreshed
+	countResponse, err := bi.client.FetchOpenIssuesSince(bi.indexer.owner, bi.indexer.repo, "", 0, since)
+	if err != nil {
+		log.Printf("Error fetching refresh count: %v", err)
+		progressChan <- refreshProgressMsg{Err: err}
+		return
+	}
+	totalToRefresh := countResponse.Repository.Issues.TotalCount
+	log.Printf("Total issues to refresh: %d", totalToRefresh)
+
+	bi.progress.mu.Lock()
+	bi.progress.Total = totalToRefresh
+	bi.progress.mu.Unlock()
+
+	// If there's nothing to refresh, we're done.
+	if totalToRefresh == 0 {
+		bi.progress.mu.Lock()
+		bi.progress.IsComplete = true
+		bi.progress.mu.Unlock()
+		progressChan <- refreshProgressMsg{
+			Progress: 0,
+			Total:    0,
+			Done:     true,
+		}
+		log.Println("Refresh complete: no new issues")
+		return
+	}
 
 	cursor := ""
 	first := bi.batchSize
@@ -615,21 +642,19 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 		}
 
 		if len(response.Repository.Issues.Nodes) == 0 {
-			// No new or updated issues
+			// This case should ideally not be hit if totalToRefresh > 0, but as a safeguard:
 			bi.progress.mu.Lock()
 			bi.progress.IsComplete = true
 			bi.progress.mu.Unlock()
 			progressChan <- refreshProgressMsg{
 				Progress:      bi.progress.Indexed,
-				Total:         bi.progress.Indexed,
+				Total:         totalToRefresh,
 				NewIssues:     len(newIssues),
 				UpdatedIssues: len(updatedIssues),
+				Done:          true,
 			}
 			return
 		}
-
-		batchNew := 0
-		batchUpdated := 0
 
 		for _, gqlIssue := range response.Repository.Issues.Nodes {
 			issue := ConvertToGitHubIssue(gqlIssue)
@@ -642,27 +667,32 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 				Comments: issue.Comments,
 			}
 
-			// Check if this is a new or existing issue
-			// For simplicity, we'll update all of them
-			// In production, you'd check the updated timestamp to determine new vs updated
-			if bi.indexer.DocCount() < issue.Number {
-				newIssues = append(newIssues, cachedIssue)
-				batchNew++
-			} else {
-				updatedIssues = append(updatedIssues, cachedIssue)
-				batchUpdated++
+			// Check if issue exists in index to determine if it's new or an update
+			docID := fmt.Sprintf("%d", issue.Number)
+			doc, _ := bi.indexer.index.Document(docID)
 
-				// Update in index
+			if doc != nil { // Issue exists, update it
+				updatedIssues = append(updatedIssues, cachedIssue)
 				if err := bi.indexer.UpdateSingle(issue); err != nil {
 					log.Printf("Warning: Could not update issue #%d in index: %v", issue.Number, err)
+				}
+			} else { // New issue, index it
+				newIssues = append(newIssues, cachedIssue)
+				if err := bi.indexer.IndexSingle(issue); err != nil {
+					log.Printf("Warning: Could not index new issue #%d: %v", issue.Number, err)
 				}
 			}
 		}
 
-		// Save updates to cache
+		// Save updates and new issues to cache
 		if len(updatedIssues) > 0 {
 			if err := bi.cache.UpdateIssues(updatedIssues); err != nil {
-				log.Printf("Warning: Could not update cache: %v", err)
+				log.Printf("Warning: Could not update cache for updated issues: %v", err)
+			}
+		}
+		if len(newIssues) > 0 {
+			if err := bi.cache.AppendIssues(newIssues); err != nil {
+				log.Printf("Warning: Could not update cache for new issues: %v", err)
 			}
 		}
 
@@ -677,7 +707,7 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 		// Send progress update
 		progressChan <- refreshProgressMsg{
 			Progress:      bi.progress.Indexed,
-			Total:         -1, // Unknown for refresh
+			Total:         totalToRefresh,
 			NewIssues:     len(newIssues),
 			UpdatedIssues: len(updatedIssues),
 			Done:          !response.Repository.Issues.PageInfo.HasNextPage,

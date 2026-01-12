@@ -110,9 +110,9 @@ query FetchIssues($owner: String!, $name: String!, $cursor: String, $first: Int!
 
 // Query to fetch only open issues (for incremental refresh)
 const openIssuesQuery = `
-query FetchOpenIssues($owner: String!, $name: String!, $cursor: String, $first: Int!, $since: DateTime!) {
+query FetchOpenIssues($owner: String!, $name: String!, $cursor: String, $first: Int!, $since: DateTime) {
   repository(owner: $owner, name: $name) {
-    issues(first: $first, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}, states: [OPEN], since: $since) {
+    issues(first: $first, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}, states: [OPEN], filterBy: {since: $since}) {
       totalCount
       pageInfo {
         hasNextPage
