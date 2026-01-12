@@ -1,0 +1,170 @@
+package main
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/blevesearch/bleve/v2"
+	"github.com/charmbracelet/bubbles/list"
+)
+
+// GitHubIssue represents a document in our index
+type GitHubIssue struct {
+	Number   int      `json:"number"`
+	Title    string   `json:"title"`
+	Body     string   `json:"body"`
+	Labels   []string `json:"labels"`
+	State    string   `json:"state"`
+	Comments string   `json:"comments"`
+}
+
+// DuplicateResult wraps a potential duplicate with similarity info
+type DuplicateResult struct {
+	Issue      GitHubIssue
+	Score      float64
+	MatchScore string // Formatted similarity percentage
+}
+
+// TUI Messages
+type (
+	// Index loading messages
+	indexLoadedMsg struct {
+		index bleve.Index
+	}
+	indexProgressMsg struct {
+		Indexed int
+		Total   int
+		Done    bool
+		Err     error
+	}
+	indexErrorMsg struct {
+		Err error
+	}
+	startFullIndexMsg struct{}
+
+	// Cache messages
+	cacheLoadedMsg struct {
+		issues []GitHubIssue
+	}
+	cacheLoadErrorMsg struct {
+		Err error
+	}
+	cacheSavedMsg struct {
+		path string
+	}
+
+	// Issue list messages
+	recentIssuesMsg struct {
+		items []list.Item
+	}
+	issueCountMsg struct {
+		count int
+	}
+
+	// Duplicate finding messages
+	duplicatesMsg struct {
+		duplicates []DuplicateResult
+	}
+
+	// Refresh messages
+	refreshRequestMsg struct {
+		FullRefresh bool // false = open only, true = everything
+	}
+	refreshProgressMsg struct {
+		Progress      int
+		Total         int
+		NewIssues     int
+		UpdatedIssues int
+		Done          bool
+		Err           error
+	}
+	refreshCompleteMsg struct {
+		NewIssues     int
+		UpdatedIssues int
+		TotalIndexed  int
+	}
+	refreshErrorMsg struct {
+		Err error
+	}
+
+	// Status message (for toast notifications)
+	statusMessageMsg struct {
+		Message  string
+		Duration time.Duration
+	}
+)
+
+// Screen types
+type screen int
+
+const (
+	loadingScreen screen = iota
+	selectIssueScreen
+	showDuplicatesScreen
+	helpScreen
+)
+
+// IssueItem for selection list
+type IssueItem struct {
+	issue GitHubIssue
+}
+
+func (i IssueItem) Title() string {
+	labels := ""
+	if len(i.issue.Labels) > 0 {
+		labels = fmt.Sprintf(" [%s]", joinStrings(i.issue.Labels, ", "))
+	}
+	return fmt.Sprintf("#%d - %s%s", i.issue.Number, i.issue.Title, labels)
+}
+
+func (i IssueItem) Description() string {
+	preview := i.issue.Body
+	if len(preview) > 120 {
+		preview = preview[:120] + "..."
+	}
+	return preview
+}
+
+func (i IssueItem) FilterValue() string {
+	return i.issue.Title
+}
+
+// DuplicateItem for results list
+type DuplicateItem struct {
+	result DuplicateResult
+}
+
+func (d DuplicateItem) Title() string {
+	return fmt.Sprintf("#%d - %s (Similarity: %s)",
+		d.result.Issue.Number,
+		d.result.Issue.Title,
+		d.result.MatchScore)
+}
+
+func (d DuplicateItem) Description() string {
+	labels := ""
+	if len(d.result.Issue.Labels) > 0 {
+		labels = fmt.Sprintf("Labels: %s | ", joinStrings(d.result.Issue.Labels, ", "))
+	}
+	preview := d.result.Issue.Body
+	if len(preview) > 100 {
+		preview = preview[:100] + "..."
+	}
+	return fmt.Sprintf("%sState: %s\n%s", labels, d.result.Issue.State, preview)
+}
+
+func (d DuplicateItem) FilterValue() string {
+	return d.result.Issue.Title
+}
+
+// Helper function to join strings
+func joinStrings(strs []string, sep string) string {
+	if len(strs) == 0 {
+		return ""
+	}
+	result := strs[0]
+	for i := 1; i < len(strs); i++ {
+		result += sep + strs[i]
+	}
+	return result
+}

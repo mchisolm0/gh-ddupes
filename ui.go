@@ -1,0 +1,788 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/help"
+	"github.com/charmbracelet/bubbles/list"
+	"github.com/charmbracelet/bubbles/spinner"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/cli/go-gh/v2/pkg/repository"
+)
+
+// UI constants
+const (
+	defaultWidth  = 80
+	defaultHeight = 30
+)
+
+// Styles for the TUI
+var (
+	headerStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("#00AAFF")).
+			Margin(1, 2, 0, 2)
+
+	statusStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#888888")).
+			Margin(0, 2, 1, 2)
+
+	errorStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#FF5555")).
+			Margin(1, 2)
+
+	helpStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#666666")).
+			Margin(1, 2)
+)
+
+// progressTickMsg is sent periodically to check for background progress
+type progressTickMsg struct{}
+
+// Model is the main TUI model
+type Model struct {
+	// Repo info
+	owner string
+	repo  string
+
+	// Components
+	indexer   *Indexer
+	client    *GitHubClient
+	cache     *CacheManager
+	bgIndexer *BackgroundIndexer
+
+	// UI state
+	currentScreen  screen
+	showHelpScreen bool
+
+	// Lists
+	issueList   list.Model
+	resultsList list.Model
+
+	// Selected issue
+	selectedIssue *GitHubIssue
+
+	// Duplicates
+	duplicates []DuplicateResult
+
+	// Progress tracking
+	spinner         spinner.Model
+	indexProgress   int
+	indexTotal      int
+	refreshProgress int
+	refreshTotal    int
+	refreshNew      int
+	refreshUpdated  int
+	isIndexing      bool
+	isRefreshing    bool
+	hasData         bool // Have we loaded any issues yet
+
+	// Status message
+	statusMessage     string
+	statusMessageTime time.Time
+
+	// Error
+	err error
+
+	// Help
+	help help.Model
+
+	// Progress channels for background indexing
+	progressChan chan indexProgressMsg
+	refreshChan  chan refreshProgressMsg
+}
+
+// NewModel creates a new TUI model
+func NewModel() (*Model, error) {
+	// Enable debug logging - do this first
+	logFile, err := os.OpenFile("/tmp/gh-dupes.log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err == nil {
+		log.SetOutput(logFile)
+	}
+	log.Println("NewModel: Starting...")
+
+	repo, err := repository.Current()
+	if err != nil {
+		log.Printf("NewModel: Error getting repo: %v", err)
+		return nil, fmt.Errorf("not in a git repo: %w", err)
+	}
+	log.Printf("NewModel: Found repo %s/%s", repo.Owner, repo.Name)
+
+	cache, err := NewCacheManager(repo.Owner, repo.Name)
+	if err != nil {
+		return nil, fmt.Errorf("creating cache manager: %w", err)
+	}
+
+	client, err := NewGitHubClient()
+	if err != nil {
+		return nil, fmt.Errorf("creating GitHub client: %w", err)
+	}
+
+	m := &Model{
+		owner:          repo.Owner,
+		repo:           repo.Name,
+		cache:          cache,
+		client:         client,
+		currentScreen:  loadingScreen,
+		spinner:        spinner.New(spinner.WithSpinner(spinner.Dot)),
+		showHelpScreen: false,
+		help:           help.New(),
+		progressChan:   make(chan indexProgressMsg, 10),
+		refreshChan:    make(chan refreshProgressMsg, 10),
+	}
+
+	return m, nil
+}
+
+// Init initializes the model
+func (m *Model) Init() tea.Cmd {
+	log.Printf("Init: Starting for %s/%s", m.owner, m.repo)
+
+	return tea.Batch(
+		m.spinner.Tick,
+		m.checkCacheAndLoad(),
+		m.progressTick(),
+	)
+}
+
+// progressTick returns a command that checks for progress updates
+func (m *Model) progressTick() tea.Cmd {
+	return func() tea.Msg {
+		time.Sleep(100 * time.Millisecond) // Small delay to prevent CPU spinning
+		return progressTickMsg{}
+	}
+}
+
+// checkCacheAndLoad checks cache and starts loading
+func (m *Model) checkCacheAndLoad() tea.Cmd {
+	return func() tea.Msg {
+		log.Println("checkCacheAndLoad: Starting...")
+
+		// Check if cache exists
+		if m.cache.Exists() {
+			log.Println("checkCacheAndLoad: Cache exists, loading...")
+
+			cachedIssues, err := m.cache.GetIssues()
+			if err != nil {
+				log.Printf("checkCacheAndLoad: Error loading cache: %v", err)
+			} else if len(cachedIssues) > 0 {
+				log.Printf("checkCacheAndLoad: Loaded %d issues from cache", len(cachedIssues))
+
+				indexPath := m.cache.IndexPath()
+				indexer, err := NewIndexer(m.owner, m.repo, indexPath)
+				if err != nil {
+					log.Printf("checkCacheAndLoad: Error opening index: %v", err)
+				} else {
+					log.Println("checkCacheAndLoad: Index opened successfully")
+					m.indexer = indexer
+					m.bgIndexer = NewBackgroundIndexer(indexer, m.client, m.cache)
+					m.hasData = true
+					m.currentScreen = selectIssueScreen
+					log.Println("checkCacheAndLoad: Showing UI with cached data")
+
+					// Start background refresh if cache is stale
+					if m.cache.IsStale(24 * time.Hour) {
+						return refreshRequestMsg{FullRefresh: false}
+					}
+
+					return recentIssuesMsg{}
+				}
+			}
+		}
+
+		// No cache, need to fetch
+		log.Println("checkCacheAndLoad: No cache found, starting full index...")
+		return startFullIndexMsg{}
+	}
+}
+
+// startFullIndex starts a full background index
+func (m *Model) startFullIndex() tea.Cmd {
+	return func() tea.Msg {
+		log.Println("startFullIndex: Starting...")
+		indexPath := m.cache.IndexPath()
+		log.Printf("startFullIndex: Index path: %s", indexPath)
+
+		indexer, err := NewIndexer(m.owner, m.repo, indexPath)
+		if err != nil {
+			log.Printf("startFullIndex: Error creating indexer: %v", err)
+			return indexErrorMsg{Err: err}
+		}
+		log.Println("startFullIndex: Indexer created")
+		m.indexer = indexer
+		m.bgIndexer = NewBackgroundIndexer(indexer, m.client, m.cache)
+
+		// Initialize cache metadata
+		metadata := &CacheMetadata{
+			Owner: m.owner,
+			Repo:  m.repo,
+		}
+		m.cache.SaveMetadata(metadata)
+
+		// Start background indexing
+		log.Println("startFullIndex: Starting background indexing...")
+		bgProgressChan, err := m.bgIndexer.StartFullIndex()
+		if err != nil {
+			log.Printf("startFullIndex: Error starting background indexer: %v", err)
+			return indexErrorMsg{Err: err}
+		}
+		log.Println("startFullIndex: Background indexer started")
+
+		m.isIndexing = true
+
+		// Forward progress updates to our channel
+		go func() {
+			log.Println("startFullIndex: Progress goroutine started")
+			for p := range bgProgressChan {
+				log.Printf("startFullIndex: Progress update: %d/%d done=%v err=%v", p.Indexed, p.Total, p.Done, p.Err)
+				msg := indexProgressMsg{
+					Indexed: p.Indexed,
+					Total:   p.Total,
+					Done:    p.Done,
+					Err:     p.Err,
+				}
+				select {
+				case m.progressChan <- msg:
+				default:
+					// Channel full, skip
+				}
+			}
+		}()
+
+		// Stay on loading screen until first data arrives
+		m.currentScreen = loadingScreen
+		log.Println("startFullIndex: Returning from startFullIndex, screen set to loading")
+		return nil
+	}
+}
+
+// createIssueList creates a new issue list
+func (m *Model) createIssueList(issues []GitHubIssue) list.Model {
+	items := make([]list.Item, len(issues))
+	for i, issue := range issues {
+		items[i] = IssueItem{issue: issue}
+	}
+	l := list.New(items, list.NewDefaultDelegate(), defaultWidth, defaultHeight-5)
+	l.SetStatusBarItemName("issue", "issues")
+	l.Title = fmt.Sprintf("Select an issue from %s/%s", m.owner, m.repo)
+	return l
+}
+
+// createResultsList creates a new duplicates results list
+func (m *Model) createResultsList(duplicates []DuplicateResult) list.Model {
+	items := make([]list.Item, len(duplicates))
+	for i, d := range duplicates {
+		items[i] = DuplicateItem{result: d}
+	}
+	l := list.New(items, list.NewDefaultDelegate(), defaultWidth, defaultHeight-5)
+	l.SetStatusBarItemName("duplicate", "duplicates")
+	if m.selectedIssue != nil {
+		l.Title = fmt.Sprintf("Possible duplicates for #%d: %s",
+			m.selectedIssue.Number, m.selectedIssue.Title)
+	}
+	return l
+}
+
+// Update handles messages
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.err != nil {
+		return m, tea.Quit
+	}
+
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		return m.handleKeyMsg(msg)
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+
+	case progressTickMsg:
+		cmds := []tea.Cmd{m.progressTick()}
+
+		// Check progress channel
+		select {
+		case pMsg := <-m.progressChan:
+			log.Printf("Progress: %d/%d, done=%v", pMsg.Indexed, pMsg.Total, pMsg.Done)
+			m.indexProgress = pMsg.Indexed
+			m.indexTotal = pMsg.Total
+			m.isIndexing = !pMsg.Done
+			m.hasData = m.indexer != nil && m.indexer.DocCount() > 0
+
+			// Switch to issue list screen once we have data
+			if m.currentScreen == loadingScreen && m.hasData {
+				m.currentScreen = selectIssueScreen
+				log.Printf("Switching to issue list: %d issues indexed", m.indexer.DocCount())
+			}
+
+			if pMsg.Err != nil {
+				m.err = pMsg.Err
+			}
+
+			if pMsg.Done {
+				m.isIndexing = false
+				log.Printf("Indexing complete: %d issues", m.indexProgress)
+			}
+		default:
+			// No progress message ready
+		}
+
+		// Check refresh channel
+		select {
+		case rMsg := <-m.refreshChan:
+			m.refreshProgress = rMsg.Progress
+			m.refreshTotal = rMsg.Total
+			m.refreshNew = rMsg.NewIssues
+			m.refreshUpdated = rMsg.UpdatedIssues
+			m.isRefreshing = !rMsg.Done
+
+			if rMsg.Done {
+				m.setStatusMessage(fmt.Sprintf("Refresh complete: %d new, %d updated",
+					rMsg.NewIssues, rMsg.UpdatedIssues))
+			}
+			if rMsg.Err != nil {
+				m.setStatusMessage(fmt.Sprintf("Refresh error: %v", rMsg.Err))
+			}
+		default:
+			// No refresh message ready
+		}
+
+		return m, tea.Batch(cmds...)
+
+	case tea.WindowSizeMsg:
+		if m.currentScreen == selectIssueScreen {
+			m.issueList.SetSize(msg.Width, msg.Height-5)
+		} else if m.currentScreen == showDuplicatesScreen {
+			m.resultsList.SetSize(msg.Width, msg.Height-5)
+		}
+		return m, nil
+
+	case startFullIndexMsg:
+		log.Println("Update: Received startFullIndexMsg, starting full index...")
+		return m, m.startFullIndex()
+
+	case indexErrorMsg:
+		m.err = msg.Err
+		return m, tea.Quit
+
+	case recentIssuesMsg:
+		// Reload issue list from index if we have data
+		if m.indexer != nil && m.indexer.DocCount() > 0 && m.currentScreen != showDuplicatesScreen {
+			issues, _ := m.indexer.SearchOpenIssues(100)
+			if len(issues) > 0 {
+				m.issueList = m.createIssueList(issues)
+				m.hasData = true
+			}
+		}
+		return m, nil
+
+	case duplicatesMsg:
+		m.duplicates = msg.duplicates
+		m.resultsList = m.createResultsList(msg.duplicates)
+		m.currentScreen = showDuplicatesScreen
+		return m, nil
+
+	case refreshRequestMsg:
+		return m.handleRefreshRequest(msg)
+
+	case refreshErrorMsg:
+		m.isRefreshing = false
+		m.setStatusMessage(fmt.Sprintf("Refresh error: %v", msg.Err))
+		return m, nil
+
+	case statusMessageMsg:
+		m.setStatusMessage(msg.Message)
+		return m, nil
+	}
+
+	// Handle screen-specific updates
+	switch m.currentScreen {
+	case selectIssueScreen:
+		var cmd tea.Cmd
+		m.issueList, cmd = m.issueList.Update(msg)
+		return m, cmd
+
+	case showDuplicatesScreen:
+		var cmd tea.Cmd
+		m.resultsList, cmd = m.resultsList.Update(msg)
+		return m, cmd
+	}
+
+	return m, nil
+}
+
+// handleKeyMsg handles key presses
+func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// Help screen toggle
+	if msg.String() == "?" {
+		if m.currentScreen == helpScreen {
+			m.currentScreen = selectIssueScreen
+			m.showHelpScreen = false
+		} else {
+			m.showHelpScreen = true
+			m.currentScreen = helpScreen
+		}
+		return m, nil
+	}
+
+	// Handle help screen
+	if m.currentScreen == helpScreen {
+		m.currentScreen = selectIssueScreen
+		m.showHelpScreen = false
+		return m, nil
+	}
+
+	switch msg.String() {
+	case "ctrl+c", "q":
+		return m, tea.Quit
+
+	case "r":
+		if !m.isRefreshing && !m.isIndexing {
+			m.isRefreshing = true
+			m.setStatusMessage("Refreshing open issues...")
+			return m, m.startRefresh(false)
+		}
+		return m, nil
+
+	case "R":
+		if !m.isRefreshing && !m.isIndexing {
+			m.isRefreshing = true
+			m.setStatusMessage("Full refresh in progress...")
+			return m, m.startRefresh(true)
+		}
+		return m, nil
+
+	case "c":
+		m.setStatusMessage("Clearing cache...")
+		return m, m.clearCache()
+
+	case "esc":
+		if m.currentScreen == showDuplicatesScreen {
+			m.currentScreen = selectIssueScreen
+			m.selectedIssue = nil
+		}
+		return m, nil
+
+	case "enter":
+		if m.currentScreen == selectIssueScreen {
+			if item, ok := m.issueList.SelectedItem().(IssueItem); ok {
+				m.selectedIssue = &item.issue
+				m.currentScreen = loadingScreen
+				return m, tea.Batch(
+					m.spinner.Tick,
+					m.findDuplicates(item.issue.Number),
+				)
+			}
+		}
+		return m, nil
+	}
+
+	return m, nil
+}
+
+// handleRefreshRequest handles a refresh request
+func (m *Model) handleRefreshRequest(msg refreshRequestMsg) (tea.Model, tea.Cmd) {
+	m.isRefreshing = true
+	return m, m.startRefresh(msg.FullRefresh)
+}
+
+// startRefresh starts a background refresh
+func (m *Model) startRefresh(fullRefresh bool) tea.Cmd {
+	return func() tea.Msg {
+		if m.bgIndexer == nil {
+			return refreshErrorMsg{Err: fmt.Errorf("indexer not initialized")}
+		}
+
+		var since time.Time
+		if !fullRefresh {
+			since = time.Now().Add(-24 * time.Hour)
+		}
+
+		bgProgressChan, err := m.bgIndexer.StartRefresh(since)
+		if err != nil {
+			return refreshErrorMsg{Err: err}
+		}
+
+		// Forward progress updates to our channel
+		go func() {
+			for p := range bgProgressChan {
+				msg := refreshProgressMsg{
+					Progress:      p.Progress,
+					Total:         p.Total,
+					NewIssues:     p.NewIssues,
+					UpdatedIssues: p.UpdatedIssues,
+					Done:          p.Done,
+					Err:           p.Err,
+				}
+				select {
+				case m.refreshChan <- msg:
+				default:
+					// Channel full, skip
+				}
+			}
+		}()
+
+		// Return a message to trigger the first tick check
+		return progressTickMsg{}
+	}
+}
+
+// clearCache clears the cache and rebuilds
+func (m *Model) clearCache() tea.Cmd {
+	return func() tea.Msg {
+		if m.indexer != nil {
+			m.indexer.Close()
+		}
+
+		if err := m.cache.Clear(); err != nil {
+			m.setStatusMessage(fmt.Sprintf("Error clearing cache: %v", err))
+			return nil
+		}
+
+		m.setStatusMessage("Cache cleared, rebuilding...")
+		m.hasData = false
+
+		return m.startFullIndex()
+	}
+}
+
+// findDuplicates finds duplicates for an issue
+func (m *Model) findDuplicates(issueNumber int) tea.Cmd {
+	return func() tea.Msg {
+		if m.indexer == nil {
+			return fmt.Errorf("indexer not initialized")
+		}
+
+		duplicates, err := m.indexer.FindDuplicates(fmt.Sprintf("%d", issueNumber), 20)
+		if err != nil {
+			return fmt.Errorf("finding duplicates: %w", err)
+		}
+
+		return duplicatesMsg{duplicates: duplicates}
+	}
+}
+
+// setStatusMessage sets a status message
+func (m *Model) setStatusMessage(msg string) {
+	m.statusMessage = msg
+	m.statusMessageTime = time.Now()
+}
+
+// View renders the UI
+func (m *Model) View() string {
+	if m.err != nil {
+		return errorStyle.Render(fmt.Sprintf("Error: %v\n", m.err))
+	}
+
+	if m.showHelpScreen {
+		return m.helpView()
+	}
+
+	switch m.currentScreen {
+	case loadingScreen:
+		return m.loadingView()
+
+	case selectIssueScreen:
+		return m.issueListView()
+
+	case showDuplicatesScreen:
+		return m.duplicatesView()
+
+	case helpScreen:
+		return m.helpView()
+	}
+
+	return ""
+}
+
+// loadingView shows the loading screen
+func (m *Model) loadingView() string {
+	var content strings.Builder
+
+	content.WriteString(headerStyle.Render("gh-ddupes"))
+	content.WriteString("\n\n")
+
+	if m.isIndexing {
+		if m.indexTotal > 0 {
+			percent := float64(m.indexProgress) / float64(m.indexTotal) * 100
+			content.WriteString(fmt.Sprintf("%s Indexing: %d/%d issues (%.1f%%)\n",
+				m.spinner.View(), m.indexProgress, m.indexTotal, percent))
+		} else {
+			content.WriteString(fmt.Sprintf("%s Indexing: %d issues...\n",
+				m.spinner.View(), m.indexProgress))
+		}
+	} else if m.isRefreshing {
+		content.WriteString(fmt.Sprintf("%s Refreshing open issues...", m.spinner.View()))
+	} else {
+		content.WriteString(fmt.Sprintf("%s Loading...", m.spinner.View()))
+	}
+
+	content.WriteString("\n")
+	content.WriteString(statusStyle.Render(m.statusBar()))
+
+	return lipgloss.NewStyle().
+		Margin(1, 2).
+		Render(content.String())
+}
+
+// issueListView shows the issue selection list
+func (m *Model) issueListView() string {
+	var content strings.Builder
+
+	content.WriteString(headerStyle.Render("gh-ddupes"))
+	content.WriteString("\n")
+	content.WriteString(statusStyle.Render(m.statusBar()))
+	content.WriteString("\n")
+
+	// Query fresh data from the index
+	var issues []GitHubIssue
+	if m.indexer != nil && m.indexer.DocCount() > 0 {
+		issues, _ = m.indexer.SearchOpenIssues(100)
+	}
+
+	if len(issues) > 0 {
+		m.issueList = m.createIssueList(issues)
+		content.WriteString(m.issueList.View())
+	} else if m.isIndexing || m.isRefreshing {
+		// Still loading - show spinner
+		if m.indexTotal > 0 {
+			content.WriteString(fmt.Sprintf("\n%s Loading: %d/%d issues...\n",
+				m.spinner.View(), m.indexProgress, m.indexTotal))
+		} else {
+			content.WriteString(fmt.Sprintf("\n%s Loading issues...\n", m.spinner.View()))
+		}
+	} else {
+		// No issues and not loading
+		content.WriteString(errorStyle.Render(
+			fmt.Sprintf("No open issues found for %s/%s", m.owner, m.repo)))
+	}
+
+	return lipgloss.NewStyle().
+		Margin(0, 2).
+		Render(content.String())
+}
+
+// duplicatesView shows duplicate results
+func (m *Model) duplicatesView() string {
+	var content strings.Builder
+
+	if m.selectedIssue != nil {
+		content.WriteString(headerStyle.Render(
+			fmt.Sprintf("Selected Issue: #%d - %s", m.selectedIssue.Number, m.selectedIssue.Title)))
+	}
+	content.WriteString("\n")
+	content.WriteString(statusStyle.Render(m.statusBar()))
+	content.WriteString("\n")
+
+	if len(m.duplicates) == 0 {
+		content.WriteString(errorStyle.Render(
+			fmt.Sprintf("No duplicates found for #%d", m.selectedIssue.Number)))
+	} else {
+		content.WriteString(m.resultsList.View())
+	}
+
+	return lipgloss.NewStyle().
+		Margin(0, 2).
+		Render(content.String())
+}
+
+// helpView shows the help screen
+func (m *Model) helpView() string {
+	var content strings.Builder
+
+	content.WriteString(headerStyle.Render("gh-ddupes - Keybindings"))
+	content.WriteString("\n\n")
+
+	bindings := []struct {
+		Key    string
+		Action string
+	}{
+		{"↑/↓ or j/k", "Navigate list"},
+		{"Enter", "Select issue to find duplicates"},
+		{"r", "Refresh open issues (background)"},
+		{"R", "Full refresh of all issues (background)"},
+		{"c", "Clear cache and rebuild"},
+		{"esc", "Go back / Cancel selection"},
+		{"?", "Show this help"},
+		{"q / ctrl+c", "Quit"},
+	}
+
+	for _, b := range bindings {
+		content.WriteString(fmt.Sprintf("  %-15s  %s\n", b.Key, b.Action))
+	}
+
+	content.WriteString("\n")
+	content.WriteString(statusStyle.Render(m.statusBar()))
+
+	return helpStyle.Render(content.String())
+}
+
+// statusBar returns the status bar content
+func (m *Model) statusBar() string {
+	var parts []string
+
+	// Show loading/indexing progress
+	if m.isIndexing {
+		if m.indexTotal > 0 {
+			parts = append(parts, fmt.Sprintf("%s Loading: %d/%d",
+				m.spinner.View(), m.indexProgress, m.indexTotal))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s Loading: %d issues",
+				m.spinner.View(), m.indexProgress))
+		}
+	}
+
+	// Show refresh progress
+	if m.isRefreshing {
+		if m.refreshTotal > 0 {
+			parts = append(parts, fmt.Sprintf("%s Refreshing: %d/%d (%d new, %d updated)",
+				m.spinner.View(), m.refreshProgress, m.refreshTotal, m.refreshNew, m.refreshUpdated))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s Refreshing...",
+				m.spinner.View()))
+		}
+	}
+
+	// Show indexed count
+	if m.indexer != nil && m.indexer.DocCount() > 0 {
+		parts = append(parts, fmt.Sprintf("%d issues indexed", m.indexer.DocCount()))
+	}
+
+	// Show last refresh time
+	if m.cache != nil && m.cache.Exists() {
+		age := m.cache.LastRefreshAge()
+		if age > 0 {
+			parts = append(parts, fmt.Sprintf("Updated %s ago", humanizeDuration(age)))
+		}
+	}
+
+	// Show status message if recent
+	if m.statusMessage != "" && time.Since(m.statusMessageTime) < 5*time.Second {
+		parts = append(parts, m.statusMessage)
+	}
+
+	// Add help hint
+	parts = append(parts, "'?' for help")
+
+	return strings.Join(parts, " | ")
+}
+
+// humanizeDuration returns a human-readable duration
+func humanizeDuration(d time.Duration) string {
+	if d < time.Minute {
+		return "seconds"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%d min", int(d.Minutes()))
+	}
+	if d < 24*time.Hour {
+		return fmt.Sprintf("%d hr", int(d.Hours()))
+	}
+	return fmt.Sprintf("%d days", int(d.Hours()/24))
+}
