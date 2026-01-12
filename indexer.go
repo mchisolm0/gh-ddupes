@@ -293,10 +293,14 @@ func (i *Indexer) SearchOpenIssues(limit int) ([]GitHubIssue, error) {
 		return nil, fmt.Errorf("index is not open")
 	}
 
-	query := bleve.NewMatchAllQuery()
+	// More efficient query that filters for open issues in Bleve
+	query := bleve.NewTermQuery("open")
+	query.SetField("state")
+
 	search := bleve.NewSearchRequest(query)
 	search.Size = limit
 	search.Fields = []string{"*"}
+	search.SortBy([]string{"-number"}) // Higher number = newer issue
 
 	results, err := i.index.Search(search)
 	if err != nil {
@@ -305,20 +309,19 @@ func (i *Indexer) SearchOpenIssues(limit int) ([]GitHubIssue, error) {
 
 	var issues []GitHubIssue
 	for _, hit := range results.Hits {
-		if state, ok := hit.Fields["state"].(string); ok && state == "open" {
-			issue := GitHubIssue{
-				Number: int(hit.Fields["number"].(float64)),
-				Title:  hit.Fields["title"].(string),
-				Body:   hit.Fields["body"].(string),
-				State:  state,
-			}
-			if labels, ok := hit.Fields["labels"].([]interface{}); ok {
-				for _, l := range labels {
-					issue.Labels = append(issue.Labels, l.(string))
-				}
-			}
-			issues = append(issues, issue)
+		// The query ensures we only get open issues, so no need to check state here
+		issue := GitHubIssue{
+			Number: int(hit.Fields["number"].(float64)),
+			Title:  hit.Fields["title"].(string),
+			Body:   hit.Fields["body"].(string),
+			State:  hit.Fields["state"].(string),
 		}
+		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
+			for _, l := range labels {
+				issue.Labels = append(issue.Labels, l.(string))
+			}
+		}
+		issues = append(issues, issue)
 	}
 
 	return issues, nil
