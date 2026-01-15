@@ -750,7 +750,16 @@ func (m *Model) createIssueList(issues []GitHubIssue) list.Model {
 	for i, issue := range issues {
 		items[i] = IssueItem{issue: issue}
 	}
-	l := list.New(items, list.NewDefaultDelegate(), defaultWidth, defaultHeight-5)
+	// Use actual dimensions if available, otherwise defaults
+	width := m.width
+	height := m.height
+	if width == 0 {
+		width = defaultWidth
+	}
+	if height == 0 {
+		height = defaultHeight
+	}
+	l := list.New(items, list.NewDefaultDelegate(), width, height-5)
 	l.SetStatusBarItemName("issue", "issues")
 	l.Title = fmt.Sprintf("Select an issue from %s/%s", m.owner, m.repo)
 	return l
@@ -762,7 +771,16 @@ func (m *Model) createResultsList(duplicates []DuplicateResult) list.Model {
 	for i, d := range duplicates {
 		items[i] = DuplicateItem{result: d}
 	}
-	l := list.New(items, list.NewDefaultDelegate(), defaultWidth, defaultHeight-5)
+	// Use actual dimensions if available, otherwise defaults
+	width := m.width
+	height := m.height
+	if width == 0 {
+		width = defaultWidth
+	}
+	if height == 0 {
+		height = defaultHeight
+	}
+	l := list.New(items, list.NewDefaultDelegate(), width, height-5)
 	l.SetStatusBarItemName("duplicate", "duplicates")
 	if m.selectedIssue != nil {
 		l.Title = fmt.Sprintf("Possible duplicates for #%d: %s",
@@ -903,9 +921,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		if m.currentScreen == selectIssueScreen {
+		// Always resize lists if they've been initialized
+		if m.issueListInitialized {
 			m.issueList.SetSize(msg.Width, msg.Height-5)
-		} else if m.currentScreen == showDuplicatesScreen {
+		}
+		if m.currentScreen == showDuplicatesScreen {
 			m.resultsList.SetSize(msg.Width/2, msg.Height-8) // Half width for split panel
 		}
 		return m, nil
