@@ -185,8 +185,8 @@ func (i *Indexer) DocCount() int {
 	return i.docCount
 }
 
-// FindDuplicates finds issues similar to the given issue number
-func (i *Indexer) FindDuplicates(issueNumber string, limit int) ([]DuplicateResult, error) {
+// FindDuplicates finds issues similar to the given source issue
+func (i *Indexer) FindDuplicates(source GitHubIssue, limit int) ([]DuplicateResult, error) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 
@@ -194,12 +194,25 @@ func (i *Indexer) FindDuplicates(issueNumber string, limit int) ([]DuplicateResu
 		return nil, fmt.Errorf("index is not open")
 	}
 
-	// MoreLikeThis query using query string syntax
-	mltQueryStr := fmt.Sprintf("_id:%s~1", issueNumber)
-	mltQuery := bleve.NewQueryStringQuery(mltQueryStr)
+	sourceID := fmt.Sprintf("%d", source.Number)
 
-	searchReq := bleve.NewSearchRequest(mltQuery)
-	searchReq.Size = limit
+	// Build a query from the source issue's content
+	// Combine title (weighted higher) and body for the search
+	searchText := source.Title + " " + source.Title + " " + source.Body // Title repeated for weight
+
+	// Use a match query on the combined content
+	query := bleve.NewMatchQuery(searchText)
+	query.SetField("title") // Search in title field
+
+	// Also search in body
+	bodyQuery := bleve.NewMatchQuery(searchText)
+	bodyQuery.SetField("body")
+
+	// Combine with disjunction (OR)
+	disjunction := bleve.NewDisjunctionQuery(query, bodyQuery)
+
+	searchReq := bleve.NewSearchRequest(disjunction)
+	searchReq.Size = limit + 1 // +1 to account for the source issue
 	searchReq.Fields = []string{"*"}
 
 	results, err := i.index.Search(searchReq)
@@ -212,21 +225,44 @@ func (i *Indexer) FindDuplicates(issueNumber string, limit int) ([]DuplicateResu
 
 	for _, hit := range results.Hits {
 		// Skip the source issue itself
-		if hit.ID == issueNumber {
+		if hit.ID == sourceID {
 			continue
 		}
 
+		// Safely extract fields with type checking
+		number := 0
+		if n, ok := hit.Fields["number"].(float64); ok {
+			number = int(n)
+		}
+
+		title := ""
+		if t, ok := hit.Fields["title"].(string); ok {
+			title = t
+		}
+
+		body := ""
+		if b, ok := hit.Fields["body"].(string); ok {
+			body = b
+		}
+
+		state := ""
+		if s, ok := hit.Fields["state"].(string); ok {
+			state = s
+		}
+
 		issue := GitHubIssue{
-			Number: int(hit.Fields["number"].(float64)),
-			Title:  hit.Fields["title"].(string),
-			Body:   hit.Fields["body"].(string),
-			State:  hit.Fields["state"].(string),
+			Number: number,
+			Title:  title,
+			Body:   body,
+			State:  state,
 		}
 
 		// Reconstruct labels
 		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
 			for _, l := range labels {
-				issue.Labels = append(issue.Labels, l.(string))
+				if labelStr, ok := l.(string); ok {
+					issue.Labels = append(issue.Labels, labelStr)
+				}
 			}
 		}
 
@@ -241,6 +277,11 @@ func (i *Indexer) FindDuplicates(issueNumber string, limit int) ([]DuplicateResu
 			Score:      hit.Score,
 			MatchScore: fmt.Sprintf("%.1f%%", similarity),
 		})
+
+		// Limit results
+		if len(duplicates) >= limit {
+			break
+		}
 	}
 
 	return duplicates, nil

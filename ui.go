@@ -905,7 +905,7 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.currentScreen = loadingScreen
 				return m, tea.Batch(
 					m.spinner.Tick,
-					m.findDuplicates(item.issue.Number),
+					m.findDuplicates(item.issue),
 				)
 			}
 		}
@@ -983,13 +983,13 @@ func (m *Model) clearCache() tea.Cmd {
 }
 
 // findDuplicates finds duplicates for an issue
-func (m *Model) findDuplicates(issueNumber int) tea.Cmd {
+func (m *Model) findDuplicates(issue GitHubIssue) tea.Cmd {
 	return func() tea.Msg {
 		if m.indexer == nil {
 			return fmt.Errorf("indexer not initialized")
 		}
 
-		duplicates, err := m.indexer.FindDuplicates(fmt.Sprintf("%d", issueNumber), 20)
+		duplicates, err := m.indexer.FindDuplicates(issue, 20)
 		if err != nil {
 			return fmt.Errorf("finding duplicates: %w", err)
 		}
