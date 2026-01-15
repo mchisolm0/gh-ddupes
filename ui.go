@@ -7,12 +7,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/cli/go-gh/v2/pkg/repository"
+	"github.com/pkg/browser"
 )
 
 // UI constants
@@ -60,6 +62,12 @@ type Model struct {
 	currentScreen  screen
 	showHelpScreen bool
 
+	// Filter state
+	filterMode  FilterMode
+	openCount   int
+	closedCount int
+	allIssues   []GitHubIssue // All issues from cache (for filtering)
+
 	// Lists
 	issueList   list.Model
 	resultsList list.Model
@@ -81,6 +89,10 @@ type Model struct {
 	isIndexing      bool
 	isRefreshing    bool
 	hasData         bool // Have we loaded any issues yet
+
+	// Key sequence tracking (for gg)
+	lastKey     string
+	lastKeyTime time.Time
 
 	// Status message
 	statusMessage     string
@@ -129,6 +141,7 @@ func NewModel() (*Model, error) {
 		cache:          cache,
 		client:         client,
 		currentScreen:  loadingScreen,
+		filterMode:     FilterOpen, // Default to showing open issues
 		spinner:        spinner.New(spinner.WithSpinner(spinner.Dot)),
 		showHelpScreen: false,
 		help:           help.New(),
@@ -146,6 +159,124 @@ func (m *Model) Close() {
 	}
 	if m.cache != nil {
 		m.cache.Close()
+	}
+}
+
+// loadIssuesFromCache loads all issues from cache and updates counts
+func (m *Model) loadIssuesFromCache() {
+	if m.cache == nil {
+		return
+	}
+
+	issues, err := m.cache.GetIssues()
+	if err != nil {
+		log.Printf("Error loading issues from cache: %v", err)
+		return
+	}
+
+	m.allIssues = issues
+
+	// Count open/closed
+	m.openCount = 0
+	m.closedCount = 0
+	for _, issue := range issues {
+		if issue.State == "open" || issue.State == "OPEN" {
+			m.openCount++
+		} else {
+			m.closedCount++
+		}
+	}
+}
+
+// filterIssues returns issues based on current filter mode
+func (m *Model) filterIssues() []GitHubIssue {
+	if len(m.allIssues) == 0 {
+		return nil
+	}
+
+	switch m.filterMode {
+	case FilterOpen:
+		var result []GitHubIssue
+		for _, issue := range m.allIssues {
+			if issue.State == "open" || issue.State == "OPEN" {
+				result = append(result, issue)
+			}
+		}
+		return result
+	case FilterClosed:
+		var result []GitHubIssue
+		for _, issue := range m.allIssues {
+			if issue.State == "closed" || issue.State == "CLOSED" {
+				result = append(result, issue)
+			}
+		}
+		return result
+	default: // FilterAll
+		return m.allIssues
+	}
+}
+
+// refreshIssueList updates the issue list based on current filter
+func (m *Model) refreshIssueList() {
+	issues := m.filterIssues()
+	if len(issues) > 0 {
+		m.issueList = m.createIssueList(issues)
+		m.hasData = true
+	}
+}
+
+// getIssueURL returns the GitHub URL for an issue
+func (m *Model) getIssueURL(number int) string {
+	return fmt.Sprintf("https://github.com/%s/%s/issues/%d", m.owner, m.repo, number)
+}
+
+// openInBrowser opens the currently selected issue in the browser
+func (m *Model) openInBrowser() tea.Cmd {
+	return func() tea.Msg {
+		var number int
+		if m.currentScreen == selectIssueScreen {
+			if item, ok := m.issueList.SelectedItem().(IssueItem); ok {
+				number = item.issue.Number
+			}
+		} else if m.currentScreen == showDuplicatesScreen {
+			if item, ok := m.resultsList.SelectedItem().(DuplicateItem); ok {
+				number = item.result.Issue.Number
+			}
+		}
+
+		if number > 0 {
+			url := m.getIssueURL(number)
+			if err := browser.OpenURL(url); err != nil {
+				return statusMessageMsg{Message: fmt.Sprintf("Failed to open browser: %v", err)}
+			}
+			return statusMessageMsg{Message: fmt.Sprintf("Opened #%d in browser", number)}
+		}
+		return nil
+	}
+}
+
+// copyIssueURL copies the URL of the currently selected issue to clipboard
+func (m *Model) copyIssueURL() tea.Cmd {
+	return func() tea.Msg {
+		var number int
+		if m.currentScreen == selectIssueScreen {
+			if item, ok := m.issueList.SelectedItem().(IssueItem); ok {
+				number = item.issue.Number
+			}
+		} else if m.currentScreen == showDuplicatesScreen {
+			if item, ok := m.resultsList.SelectedItem().(DuplicateItem); ok {
+				number = item.result.Issue.Number
+			}
+		}
+
+		if number > 0 {
+			url := m.getIssueURL(number)
+			if err := clipboard.WriteAll(url); err != nil {
+				return statusMessageMsg{Message: fmt.Sprintf("Failed to copy URL: %v", err)}
+			}
+			return statusMessageMsg{Message: fmt.Sprintf("Copied URL for #%d", number)}
+		}
+		return nil
 	}
 }
 
@@ -177,11 +308,12 @@ func (m *Model) checkCacheAndLoad() tea.Cmd {
 		if m.cache.Exists() {
 			log.Println("checkCacheAndLoad: Cache exists, loading...")
 
-			cachedIssues, err := m.cache.GetIssues()
-			if err != nil {
-				log.Printf("checkCacheAndLoad: Error loading cache: %v", err)
-			} else if len(cachedIssues) > 0 {
-				log.Printf("checkCacheAndLoad: Loaded %d issues from cache", len(cachedIssues))
+			// Load all issues from cache for filtering
+			m.loadIssuesFromCache()
+
+			if len(m.allIssues) > 0 {
+				log.Printf("checkCacheAndLoad: Loaded %d issues from cache (%d open, %d closed)",
+					len(m.allIssues), m.openCount, m.closedCount)
 
 				indexPath := m.cache.IndexPath()
 				indexer, err := NewIndexer(m.owner, m.repo, indexPath)
@@ -347,6 +479,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Switch to issue list screen once we have data
 			if m.currentScreen == loadingScreen && m.hasData {
 				m.currentScreen = selectIssueScreen
+				// Reload issues from cache when switching
+				m.loadIssuesFromCache()
 				log.Printf("Switching to issue list: %d issues indexed", m.indexer.DocCount())
 			}
 
@@ -356,6 +490,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			if pMsg.Done {
 				m.isIndexing = false
+				// Refresh counts after indexing completes
+				m.loadIssuesFromCache()
 				log.Printf("Indexing complete: %d issues", m.indexProgress)
 			}
 		default:
@@ -372,6 +508,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.isRefreshing = !rMsg.Done
 
 			if rMsg.Done {
+				// Refresh counts and issue list after refresh completes
+				m.loadIssuesFromCache()
 				m.setStatusMessage(fmt.Sprintf("Refresh complete: %d new, %d updated",
 					rMsg.NewIssues, rMsg.UpdatedIssues))
 			}
@@ -401,13 +539,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case recentIssuesMsg:
-		// Reload issue list from index if we have data
-		if m.indexer != nil && m.indexer.DocCount() > 0 && m.currentScreen != showDuplicatesScreen {
-			issues, _ := m.indexer.SearchOpenIssues(100)
-			if len(issues) > 0 {
-				m.issueList = m.createIssueList(issues)
-				m.hasData = true
-			}
+		// Refresh issue list from cache with current filter
+		if m.currentScreen != showDuplicatesScreen {
+			m.loadIssuesFromCache()
+			m.refreshIssueList()
 		}
 		return m, nil
 
@@ -449,8 +584,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // handleKeyMsg handles global key presses
 // Returns (nil, nil) if the key was not handled and should be passed to screen-specific handlers
 func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
 	// Help screen toggle
-	if msg.String() == "?" {
+	if key == "?" {
 		if m.currentScreen == helpScreen {
 			m.currentScreen = selectIssueScreen
 			m.showHelpScreen = false
@@ -468,9 +605,113 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	switch msg.String() {
+	// Handle gg sequence (go to top)
+	if key == "g" {
+		if m.lastKey == "g" && time.Since(m.lastKeyTime) < 500*time.Millisecond {
+			// gg - go to top
+			m.lastKey = ""
+			if m.currentScreen == selectIssueScreen {
+				m.issueList.Select(0)
+			} else if m.currentScreen == showDuplicatesScreen {
+				m.resultsList.Select(0)
+			}
+			return m, nil
+		}
+		// First g pressed, wait for second
+		m.lastKey = "g"
+		m.lastKeyTime = time.Now()
+		return m, nil
+	}
+
+	// Reset gg sequence on other keys
+	m.lastKey = ""
+
+	switch key {
 	case "ctrl+c", "q":
 		return m, tea.Quit
+
+	case "tab":
+		// Cycle filter mode: all -> open -> closed -> all
+		if m.currentScreen == selectIssueScreen {
+			m.filterMode = m.filterMode.Next()
+			m.refreshIssueList()
+			m.setStatusMessage(fmt.Sprintf("Filter: %s", m.filterMode.String()))
+		}
+		return m, nil
+
+	case "G":
+		// Go to bottom
+		if m.currentScreen == selectIssueScreen {
+			m.issueList.Select(len(m.issueList.Items()) - 1)
+		} else if m.currentScreen == showDuplicatesScreen {
+			m.resultsList.Select(len(m.resultsList.Items()) - 1)
+		}
+		return m, nil
+
+	case "ctrl+g":
+		// Toggle between top and bottom
+		if m.currentScreen == selectIssueScreen {
+			if m.issueList.Index() == 0 {
+				m.issueList.Select(len(m.issueList.Items()) - 1)
+			} else {
+				m.issueList.Select(0)
+			}
+		} else if m.currentScreen == showDuplicatesScreen {
+			if m.resultsList.Index() == 0 {
+				m.resultsList.Select(len(m.resultsList.Items()) - 1)
+			} else {
+				m.resultsList.Select(0)
+			}
+		}
+		return m, nil
+
+	case "ctrl+d":
+		// Page down (half screen)
+		if m.currentScreen == selectIssueScreen {
+			newIdx := m.issueList.Index() + 10
+			if newIdx >= len(m.issueList.Items()) {
+				newIdx = len(m.issueList.Items()) - 1
+			}
+			m.issueList.Select(newIdx)
+		} else if m.currentScreen == showDuplicatesScreen {
+			newIdx := m.resultsList.Index() + 10
+			if newIdx >= len(m.resultsList.Items()) {
+				newIdx = len(m.resultsList.Items()) - 1
+			}
+			m.resultsList.Select(newIdx)
+		}
+		return m, nil
+
+	case "ctrl+u":
+		// Page up (half screen)
+		if m.currentScreen == selectIssueScreen {
+			newIdx := m.issueList.Index() - 10
+			if newIdx < 0 {
+				newIdx = 0
+			}
+			m.issueList.Select(newIdx)
+		} else if m.currentScreen == showDuplicatesScreen {
+			newIdx := m.resultsList.Index() - 10
+			if newIdx < 0 {
+				newIdx = 0
+			}
+			m.resultsList.Select(newIdx)
+		}
+		return m, nil
+
+	case "o":
+		// Open in browser
+		if m.currentScreen == selectIssueScreen || m.currentScreen == showDuplicatesScreen {
+			return m, m.openInBrowser()
+		}
+		return m, nil
+
+	case "y":
+		// Copy URL to clipboard
+		if m.currentScreen == selectIssueScreen || m.currentScreen == showDuplicatesScreen {
+			return m, m.copyIssueURL()
+		}
+		return m, nil
 
 	case "r":
 		if !m.isRefreshing && !m.isIndexing {
@@ -673,11 +914,8 @@ func (m *Model) issueListView() string {
 	content.WriteString(statusStyle.Render(m.statusBar()))
 	content.WriteString("\n")
 
-	// Query fresh data from the index
-	var issues []GitHubIssue
-	if m.indexer != nil && m.indexer.DocCount() > 0 {
-		issues, _ = m.indexer.SearchOpenIssues(100)
-	}
+	// Get filtered issues
+	issues := m.filterIssues()
 
 	if len(issues) > 0 {
 		m.issueList = m.createIssueList(issues)
@@ -693,7 +931,7 @@ func (m *Model) issueListView() string {
 	} else {
 		// No issues and not loading
 		content.WriteString(errorStyle.Render(
-			fmt.Sprintf("No open issues found for %s/%s", m.owner, m.repo)))
+			fmt.Sprintf("No %s issues found for %s/%s", m.filterMode.String(), m.owner, m.repo)))
 	}
 
 	return lipgloss.NewStyle().
@@ -736,18 +974,43 @@ func (m *Model) helpView() string {
 		Key    string
 		Action string
 	}{
+		{"Navigation", ""},
 		{"↑/↓ or j/k", "Navigate list"},
-		{"Enter", "Select issue to find duplicates"},
+		{"gg", "Go to top"},
+		{"G", "Go to bottom"},
+		{"ctrl+g", "Toggle top/bottom"},
+		{"ctrl+d", "Page down"},
+		{"ctrl+u", "Page up"},
+		{"", ""},
+		{"Filtering", ""},
+		{"Tab", "Cycle filter (all/open/closed)"},
+		{"/", "Search/filter issues"},
+		{"", ""},
+		{"Actions", ""},
+		{"Enter", "Find duplicates for selected issue"},
+		{"o", "Open issue in browser"},
+		{"y", "Copy issue URL to clipboard"},
+		{"", ""},
+		{"Refresh", ""},
 		{"r", "Refresh open issues (background)"},
 		{"R", "Full refresh of all issues (background)"},
 		{"c", "Clear cache and rebuild"},
+		{"", ""},
+		{"Other", ""},
 		{"esc", "Go back / Cancel selection"},
 		{"?", "Show this help"},
 		{"q / ctrl+c", "Quit"},
 	}
 
 	for _, b := range bindings {
-		content.WriteString(fmt.Sprintf("  %-15s  %s\n", b.Key, b.Action))
+		if b.Key == "" && b.Action == "" {
+			content.WriteString("\n")
+		} else if b.Action == "" {
+			// Section header
+			content.WriteString(fmt.Sprintf("  %s\n", lipgloss.NewStyle().Bold(true).Render(b.Key)))
+		} else {
+			content.WriteString(fmt.Sprintf("    %-15s  %s\n", b.Key, b.Action))
+		}
 	}
 
 	content.WriteString("\n")
@@ -759,6 +1022,26 @@ func (m *Model) helpView() string {
 // statusBar returns the status bar content
 func (m *Model) statusBar() string {
 	var parts []string
+
+	// Always show repo info first
+	parts = append(parts, fmt.Sprintf("%s/%s", m.owner, m.repo))
+
+	// Show issue counts with current filter highlighted
+	if m.openCount > 0 || m.closedCount > 0 {
+		countStr := fmt.Sprintf("%s open · %s closed",
+			formatNumber(m.openCount), formatNumber(m.closedCount))
+		if m.filterMode == FilterOpen {
+			countStr = fmt.Sprintf("[%s open] · %s closed",
+				formatNumber(m.openCount), formatNumber(m.closedCount))
+		} else if m.filterMode == FilterClosed {
+			countStr = fmt.Sprintf("%s open · [%s closed]",
+				formatNumber(m.openCount), formatNumber(m.closedCount))
+		} else if m.filterMode == FilterAll {
+			countStr = fmt.Sprintf("[%s open · %s closed]",
+				formatNumber(m.openCount), formatNumber(m.closedCount))
+		}
+		parts = append(parts, countStr)
+	}
 
 	// Show loading/indexing progress
 	if m.isIndexing {
@@ -774,24 +1057,19 @@ func (m *Model) statusBar() string {
 	// Show refresh progress
 	if m.isRefreshing {
 		if m.refreshTotal > 0 {
-			parts = append(parts, fmt.Sprintf("%s Refreshing: %d/%d (%d new, %d updated)",
-				m.spinner.View(), m.refreshProgress, m.refreshTotal, m.refreshNew, m.refreshUpdated))
+			parts = append(parts, fmt.Sprintf("%s Refreshing: %d/%d",
+				m.spinner.View(), m.refreshProgress, m.refreshTotal))
 		} else {
 			parts = append(parts, fmt.Sprintf("%s Refreshing...",
 				m.spinner.View()))
 		}
 	}
 
-	// Show indexed count
-	if m.indexer != nil && m.indexer.DocCount() > 0 {
-		parts = append(parts, fmt.Sprintf("%d issues indexed", m.indexer.DocCount()))
-	}
-
 	// Show last refresh time
-	if m.cache != nil && m.cache.Exists() {
+	if m.cache != nil && m.cache.Exists() && !m.isRefreshing && !m.isIndexing {
 		age := m.cache.LastRefreshAge()
 		if age > 0 {
-			parts = append(parts, fmt.Sprintf("Updated %s ago", humanizeDuration(age)))
+			parts = append(parts, fmt.Sprintf("Cache: %s ago", humanizeDuration(age)))
 		}
 	}
 
@@ -801,9 +1079,17 @@ func (m *Model) statusBar() string {
 	}
 
 	// Add help hint
-	parts = append(parts, "'?' for help")
+	parts = append(parts, "?:help")
 
 	return strings.Join(parts, " | ")
+}
+
+// formatNumber formats a number with commas for readability
+func formatNumber(n int) string {
+	if n < 1000 {
+		return fmt.Sprintf("%d", n)
+	}
+	return fmt.Sprintf("%d,%03d", n/1000, n%1000)
 }
 
 // humanizeDuration returns a human-readable duration

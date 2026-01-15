@@ -108,9 +108,59 @@ const (
 	helpScreen
 )
 
+// FilterMode for issue list filtering
+type FilterMode int
+
+const (
+	FilterAll FilterMode = iota
+	FilterOpen
+	FilterClosed
+)
+
+// String returns the display name for the filter mode
+func (f FilterMode) String() string {
+	switch f {
+	case FilterAll:
+		return "all"
+	case FilterOpen:
+		return "open"
+	case FilterClosed:
+		return "closed"
+	default:
+		return "all"
+	}
+}
+
+// Next returns the next filter mode (for Tab cycling)
+func (f FilterMode) Next() FilterMode {
+	switch f {
+	case FilterAll:
+		return FilterOpen
+	case FilterOpen:
+		return FilterClosed
+	case FilterClosed:
+		return FilterAll
+	default:
+		return FilterAll
+	}
+}
+
 // IssueItem for selection list
 type IssueItem struct {
 	issue GitHubIssue
+}
+
+// StatusIcon returns the appropriate icon for issue state
+func (i IssueItem) StatusIcon() string {
+	if i.issue.State == "open" || i.issue.State == "OPEN" {
+		return "●" // Open issue indicator
+	}
+	return "✗" // Closed issue indicator
+}
+
+// IsOpen returns true if the issue is open
+func (i IssueItem) IsOpen() bool {
+	return i.issue.State == "open" || i.issue.State == "OPEN"
 }
 
 func (i IssueItem) Title() string {
@@ -118,7 +168,7 @@ func (i IssueItem) Title() string {
 	if len(i.issue.Labels) > 0 {
 		labels = fmt.Sprintf(" [%s]", joinStrings(i.issue.Labels, ", "))
 	}
-	return fmt.Sprintf("#%d - %s%s", i.issue.Number, i.issue.Title, labels)
+	return fmt.Sprintf("%s #%d - %s%s", i.StatusIcon(), i.issue.Number, i.issue.Title, labels)
 }
 
 func (i IssueItem) Description() string {
