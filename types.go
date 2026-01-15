@@ -8,14 +8,18 @@ import (
 	"github.com/charmbracelet/bubbles/list"
 )
 
-// GitHubIssue represents a document in our index
+// GitHubIssue represents a document in our index and cache
 type GitHubIssue struct {
-	Number   int      `json:"number"`
-	Title    string   `json:"title"`
-	Body     string   `json:"body"`
-	Labels   []string `json:"labels"`
-	State    string   `json:"state"`
-	Comments string   `json:"comments"`
+	Number       int       `json:"number"`
+	Title        string    `json:"title"`
+	Body         string    `json:"body"`
+	Labels       []string  `json:"labels"`
+	State        string    `json:"state"`         // "open" or "closed"
+	Comments     string    `json:"comments"`      // Concatenated comment bodies
+	Author       string    `json:"author"`        // Issue author username
+	CreatedAt    time.Time `json:"created_at"`    // Issue creation time
+	UpdatedAt    time.Time `json:"updated_at"`    // Last update time
+	CommentCount int       `json:"comment_count"` // Number of comments
 }
 
 // DuplicateResult wraps a potential duplicate with similarity info

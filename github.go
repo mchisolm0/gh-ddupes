@@ -302,13 +302,23 @@ func ConvertToGitHubIssue(gqlIssue GQLIssue) GitHubIssue {
 	}
 	commentsStr := joinNotEmpty("\n\n---\n\n", comments...)
 
+	// Extract author (may be nil for deleted users)
+	author := ""
+	if gqlIssue.Author.Login != "" {
+		author = gqlIssue.Author.Login
+	}
+
 	return GitHubIssue{
-		Number:   gqlIssue.Number,
-		Title:    gqlIssue.Title,
-		Body:     gqlIssue.Body,
-		Labels:   labels,
-		State:    gqlIssue.State,
-		Comments: commentsStr,
+		Number:       gqlIssue.Number,
+		Title:        gqlIssue.Title,
+		Body:         gqlIssue.Body,
+		Labels:       labels,
+		State:        gqlIssue.State,
+		Comments:     commentsStr,
+		Author:       author,
+		CreatedAt:    gqlIssue.CreatedAt,
+		UpdatedAt:    gqlIssue.UpdatedAt,
+		CommentCount: gqlIssue.Comments.TotalCount,
 	}
 }
 

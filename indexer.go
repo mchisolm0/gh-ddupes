@@ -502,19 +502,8 @@ func (bi *BackgroundIndexer) runFullIndex(progressChan chan<- indexProgressMsg) 
 			return
 		}
 
-		// Save to cache (append mode)
-		cachedIssues := make([]CachedIssue, len(issues))
-		for i, issue := range issues {
-			cachedIssues[i] = CachedIssue{
-				Number:   issue.Number,
-				Title:    issue.Title,
-				Body:     issue.Body,
-				Labels:   issue.Labels,
-				State:    issue.State,
-				Comments: issue.Comments,
-			}
-		}
-		if err := bi.cache.AppendIssues(cachedIssues); err != nil {
+		// Save to cache using new BoltDB API (directly stores GitHubIssue)
+		if err := bi.cache.UpdateIssues(issues); err != nil {
 			log.Printf("Warning: Could not save to cache: %v", err)
 		}
 
@@ -625,8 +614,8 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 
 	cursor := ""
 	first := bi.batchSize
-	var newIssues []CachedIssue
-	var updatedIssues []CachedIssue
+	var newIssues []GitHubIssue
+	var updatedIssues []GitHubIssue
 
 	for {
 		select {
@@ -661,40 +650,32 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 
 		for _, gqlIssue := range response.Repository.Issues.Nodes {
 			issue := ConvertToGitHubIssue(gqlIssue)
-			cachedIssue := CachedIssue{
-				Number:   issue.Number,
-				Title:    issue.Title,
-				Body:     issue.Body,
-				Labels:   issue.Labels,
-				State:    issue.State,
-				Comments: issue.Comments,
-			}
 
 			// Check if issue exists in index to determine if it's new or an update
 			docID := fmt.Sprintf("%d", issue.Number)
 			doc, _ := bi.indexer.index.Document(docID)
 
 			if doc != nil { // Issue exists, update it
-				updatedIssues = append(updatedIssues, cachedIssue)
+				updatedIssues = append(updatedIssues, issue)
 				if err := bi.indexer.UpdateSingle(issue); err != nil {
 					log.Printf("Warning: Could not update issue #%d in index: %v", issue.Number, err)
 				}
 			} else { // New issue, index it
-				newIssues = append(newIssues, cachedIssue)
+				newIssues = append(newIssues, issue)
 				if err := bi.indexer.IndexSingle(issue); err != nil {
 					log.Printf("Warning: Could not index new issue #%d: %v", issue.Number, err)
 				}
 			}
 		}
 
-		// Save updates and new issues to cache
+		// Save updates and new issues to cache using new BoltDB API
 		if len(updatedIssues) > 0 {
 			if err := bi.cache.UpdateIssues(updatedIssues); err != nil {
 				log.Printf("Warning: Could not update cache for updated issues: %v", err)
 			}
 		}
 		if len(newIssues) > 0 {
-			if err := bi.cache.AppendIssues(newIssues); err != nil {
+			if err := bi.cache.UpdateIssues(newIssues); err != nil {
 				log.Printf("Warning: Could not update cache for new issues: %v", err)
 			}
 		}

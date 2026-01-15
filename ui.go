@@ -139,6 +139,16 @@ func NewModel() (*Model, error) {
 	return m, nil
 }
 
+// Close cleans up resources (BoltDB, Bleve index, etc.)
+func (m *Model) Close() {
+	if m.indexer != nil {
+		m.indexer.Close()
+	}
+	if m.cache != nil {
+		m.cache.Close()
+	}
+}
+
 // Init initializes the model
 func (m *Model) Init() tea.Cmd {
 	log.Printf("Init: Starting for %s/%s", m.owner, m.repo)
@@ -296,7 +306,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		return m.handleKeyMsg(msg)
+		// Handle global keys first
+		model, cmd := m.handleKeyMsg(msg)
+		if model != nil {
+			// Key was handled by handleKeyMsg
+			return model, cmd
+		}
+		// If handleKeyMsg returned nil, the key wasn't handled - pass to screen-specific handlers
+
+		// Pass key to screen-specific list components
+		switch m.currentScreen {
+		case selectIssueScreen:
+			var cmd tea.Cmd
+			m.issueList, cmd = m.issueList.Update(msg)
+			return m, cmd
+		case showDuplicatesScreen:
+			var cmd tea.Cmd
+			m.resultsList, cmd = m.resultsList.Update(msg)
+			return m, cmd
+		}
+		return m, nil
 
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -417,7 +446,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// handleKeyMsg handles key presses
+// handleKeyMsg handles global key presses
+// Returns (nil, nil) if the key was not handled and should be passed to screen-specific handlers
 func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Help screen toggle
 	if msg.String() == "?" {
@@ -431,7 +461,7 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Handle help screen
+	// Handle help screen - any key exits
 	if m.currentScreen == helpScreen {
 		m.currentScreen = selectIssueScreen
 		m.showHelpScreen = false
@@ -466,8 +496,10 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.currentScreen == showDuplicatesScreen {
 			m.currentScreen = selectIssueScreen
 			m.selectedIssue = nil
+			return m, nil
 		}
-		return m, nil
+		// Don't handle esc on other screens - let it pass through
+		return nil, nil
 
 	case "enter":
 		if m.currentScreen == selectIssueScreen {
@@ -483,7 +515,8 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	return m, nil
+	// Key not handled - return nil to signal caller to pass to screen-specific handlers
+	return nil, nil
 }
 
 // handleRefreshRequest handles a refresh request
