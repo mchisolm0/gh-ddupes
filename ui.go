@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/cli/go-gh/v2/pkg/repository"
@@ -167,7 +168,9 @@ type Model struct {
 	issueNumberInput      string
 
 	// Expanded duplicate view (in duplicates screen)
-	expandedDuplicate *DuplicateResult
+	expandedDuplicate        *DuplicateResult
+	expandedDuplicateContent string         // Pre-rendered content for viewport
+	expandedViewport         viewport.Model // Viewport for scrolling expanded content
 
 	// Status message
 	statusMessage     string
@@ -829,6 +832,29 @@ func (m *Model) createResultsList(duplicates []DuplicateResult) list.Model {
 	return l
 }
 
+// initExpandedViewport initializes the viewport for the expanded duplicate view
+func (m *Model) initExpandedViewport() {
+	// Calculate panel width (same logic as in duplicatesView)
+	totalWidth := m.width - 4
+	if totalWidth < 60 {
+		totalWidth = 60
+	}
+	rightWidth := totalWidth * 58 / 100
+
+	// Calculate viewport height (account for panel header, border, and action hints)
+	viewportHeight := m.height - 12
+	if viewportHeight < 5 {
+		viewportHeight = 5
+	}
+
+	// Build the content
+	m.expandedDuplicateContent = m.buildExpandedDuplicateContent(rightWidth - 4) // Account for panel padding
+
+	// Initialize viewport
+	m.expandedViewport = viewport.New(rightWidth-4, viewportHeight)
+	m.expandedViewport.SetContent(m.expandedDuplicateContent)
+}
+
 // Update handles messages
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.err != nil {
@@ -852,6 +878,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.issueList, cmd = m.issueList.Update(msg)
 			return m, cmd
 		case showDuplicatesScreen:
+			// If viewing expanded duplicate, pass keys to viewport for scrolling
+			if m.expandedDuplicate != nil {
+				var cmd tea.Cmd
+				m.expandedViewport, cmd = m.expandedViewport.Update(msg)
+				return m, cmd
+			}
+			// Otherwise pass to results list
 			var cmd tea.Cmd
 			m.resultsList, cmd = m.resultsList.Update(msg)
 			return m, cmd
@@ -967,6 +1000,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.currentScreen == showDuplicatesScreen {
 			m.resultsList.SetSize(msg.Width/2, msg.Height-8) // Half width for split panel
+			// Reinitialize viewport if expanded (to handle new dimensions)
+			if m.expandedDuplicate != nil {
+				m.initExpandedViewport()
+			}
 		}
 		return m, nil
 
@@ -1329,11 +1366,14 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.expandedDuplicate != nil {
 				// Already expanded, collapse back to list
 				m.expandedDuplicate = nil
+				m.expandedDuplicateContent = ""
 			} else if len(m.duplicates) > 0 {
 				// Expand the selected duplicate
 				idx := m.resultsList.Index()
 				if idx >= 0 && idx < len(m.duplicates) {
 					m.expandedDuplicate = &m.duplicates[idx]
+					// Initialize viewport for scrolling
+					m.initExpandedViewport()
 				}
 			}
 			return m, nil
@@ -1594,7 +1634,7 @@ func (m *Model) duplicatesView() string {
 	// Action hints at the bottom (different hints based on expanded state)
 	content.WriteString("\n")
 	if m.expandedDuplicate != nil {
-		content.WriteString(actionHintStyle.Render("  d:mark duplicate  C:add comment  x:close issue  o:open in browser  y:copy URL  enter/esc:back to list"))
+		content.WriteString(actionHintStyle.Render("  j/k:scroll  d:mark duplicate  C:comment  x:close  o:open  y:copy URL  enter/esc:back"))
 	} else {
 		content.WriteString(actionHintStyle.Render("  enter:expand  d:mark duplicate  C:add comment  x:close  o:open  y:copy URL  esc:back"))
 	}
@@ -1768,15 +1808,31 @@ func (m *Model) renderDuplicatesPanel(width int) string {
 	return panelBorderStyle.Width(width).Render(content.String())
 }
 
-// renderExpandedDuplicatePanel renders a detailed view of the selected duplicate
+// renderExpandedDuplicatePanel renders a detailed view of the selected duplicate with scrolling
 func (m *Model) renderExpandedDuplicatePanel(width int) string {
 	if m.expandedDuplicate == nil {
 		return ""
 	}
 
+	// Use the viewport's view which contains the scrollable content
+	viewportContent := m.expandedViewport.View()
+
+	// Calculate available height for viewport (panel height minus border/padding)
+	panelHeight := m.height - 10 // Account for header, status bar, action hints, etc.
+	if panelHeight < 10 {
+		panelHeight = 10
+	}
+
+	// Show scroll indicator if content is scrollable
+	scrollInfo := ""
+	if m.expandedViewport.TotalLineCount() > m.expandedViewport.VisibleLineCount() {
+		scrollPercent := m.expandedViewport.ScrollPercent() * 100
+		scrollInfo = metaStyle.Render(fmt.Sprintf(" [%.0f%%]", scrollPercent))
+	}
+
+	// Build the panel with header
+	var panel strings.Builder
 	dup := m.expandedDuplicate
-	issue := &dup.Issue
-	var content strings.Builder
 
 	// Title with similarity score
 	var simStyle lipgloss.Style
@@ -1788,17 +1844,32 @@ func (m *Model) renderExpandedDuplicatePanel(width int) string {
 		simStyle = similarityLowStyle
 	}
 
-	title := panelTitleStyle.Render(fmt.Sprintf("Duplicate #%d", issue.Number))
-	content.WriteString(title)
-	content.WriteString("  ")
-	content.WriteString(simStyle.Render(dup.MatchScore))
-	content.WriteString("\n")
+	title := panelTitleStyle.Render(fmt.Sprintf("Duplicate #%d", dup.Issue.Number))
+	panel.WriteString(title)
+	panel.WriteString("  ")
+	panel.WriteString(simStyle.Render(dup.MatchScore))
+	panel.WriteString(scrollInfo)
+	panel.WriteString("\n")
 
-	// Issue title (truncate if needed)
-	issueTitle := issue.Title
-	if len(issueTitle) > width-4 {
-		issueTitle = issueTitle[:width-7] + "..."
+	// Add the scrollable viewport content
+	panel.WriteString(viewportContent)
+
+	// Apply panel border
+	return panelBorderStyle.Width(width).Render(panel.String())
+}
+
+// buildExpandedDuplicateContent generates the full content for the expanded duplicate view
+func (m *Model) buildExpandedDuplicateContent(width int) string {
+	if m.expandedDuplicate == nil {
+		return ""
 	}
+
+	dup := m.expandedDuplicate
+	issue := &dup.Issue
+	var content strings.Builder
+
+	// Issue title (full, wrapped)
+	issueTitle := wrapText(issue.Title, width-4)
 	content.WriteString(lipgloss.NewStyle().Bold(true).Render(issueTitle))
 	content.WriteString("\n\n")
 
@@ -1810,7 +1881,7 @@ func (m *Model) renderExpandedDuplicatePanel(width int) string {
 	}
 	content.WriteString("\n\n")
 
-	// Labels
+	// Labels (show all)
 	if len(issue.Labels) > 0 {
 		content.WriteString(metaStyle.Render("Labels: "))
 		for i, label := range issue.Labels {
@@ -1818,10 +1889,6 @@ func (m *Model) renderExpandedDuplicatePanel(width int) string {
 				content.WriteString(" ")
 			}
 			content.WriteString(labelStyle.Render(label))
-			if i >= 4 { // Limit to 5 labels
-				content.WriteString(metaStyle.Render(fmt.Sprintf(" +%d more", len(issue.Labels)-5)))
-				break
-			}
 		}
 		content.WriteString("\n\n")
 	}
@@ -1841,20 +1908,17 @@ func (m *Model) renderExpandedDuplicatePanel(width int) string {
 	}
 	content.WriteString("\n")
 
-	// Body preview (more lines than in source panel since this is the focus)
+	// Full body (word wrapped, no truncation)
 	content.WriteString(metaStyle.Render("Description:"))
 	content.WriteString("\n")
-	bodyPreview := issue.Body
-	maxBodyLen := (width - 4) * 10 // ~10 lines of body
-	if len(bodyPreview) > maxBodyLen {
-		bodyPreview = bodyPreview[:maxBodyLen] + "..."
+	if issue.Body != "" {
+		bodyWrapped := wrapText(issue.Body, width-4)
+		content.WriteString(bodyPreviewStyle.Render(bodyWrapped))
+	} else {
+		content.WriteString(metaStyle.Render("(No description)"))
 	}
-	// Word wrap the body
-	bodyPreview = wrapText(bodyPreview, width-4)
-	content.WriteString(bodyPreviewStyle.Render(bodyPreview))
 
-	// Apply panel border
-	return panelBorderStyle.Width(width).Render(content.String())
+	return content.String()
 }
 
 // wrapText wraps text to the specified width
@@ -1923,6 +1987,7 @@ func (m *Model) helpView() string {
 		{"", ""},
 		{"Duplicate Actions (in duplicates view)", ""},
 		{"Enter", "Expand/collapse duplicate details"},
+		{"↑/↓ or j/k", "Scroll in expanded view"},
 		{"d", "Mark selected as duplicate (add label)"},
 		{"C", "Add comment linking to source issue"},
 		{"x", "Close selected duplicate issue"},
