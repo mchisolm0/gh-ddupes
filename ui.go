@@ -145,17 +145,18 @@ type Model struct {
 	duplicates []DuplicateResult
 
 	// Progress tracking
-	spinner          spinner.Model
-	indexProgress    int
-	indexTotal       int
-	refreshProgress  int
-	refreshTotal     int
-	refreshNew       int
-	refreshUpdated   int
-	isIndexing       bool
-	isRefreshing     bool
-	hasData          bool // Have we loaded any issues yet
-	hasPendingUpdate bool // New issues available but deferred
+	spinner              spinner.Model
+	indexProgress        int
+	indexTotal           int
+	refreshProgress      int
+	refreshTotal         int
+	refreshNew           int
+	refreshUpdated       int
+	isIndexing           bool
+	isRefreshing         bool
+	hasData              bool // Have we loaded any issues yet
+	hasPendingUpdate     bool // New issues available but deferred
+	issueListInitialized bool // Has the issue list been created
 
 	// Key sequence tracking (for gg)
 	lastKey     string
@@ -338,12 +339,8 @@ func (m *Model) refreshIssueListWithDefer(checkDefer bool) {
 		return
 	}
 
-	// Check if list has been initialized (first load needs to create, not update)
-	// We use hasData as the indicator since it's set after first successful list creation
-	listInitialized := m.hasData
-
-	// Check if we should defer the update (only if list exists)
-	if checkDefer && listInitialized && m.shouldDeferListUpdate() {
+	// Check if we should defer the update (only if list is initialized)
+	if checkDefer && m.issueListInitialized && m.shouldDeferListUpdate() {
 		m.hasPendingUpdate = true
 		log.Printf("Deferring list update: user is interacting (filter state: %v, index: %d)",
 			m.issueList.FilterState(), m.issueList.Index())
@@ -351,8 +348,9 @@ func (m *Model) refreshIssueListWithDefer(checkDefer bool) {
 	}
 
 	// If list not initialized, create it; otherwise update in place
-	if !listInitialized {
+	if !m.issueListInitialized {
 		m.issueList = m.createIssueList(issues)
+		m.issueListInitialized = true
 	} else {
 		// Remember current selection by issue number
 		var selectedNumber int
@@ -1175,6 +1173,7 @@ func (m *Model) clearCache() tea.Cmd {
 
 		m.setStatusMessage("Cache cleared, rebuilding...")
 		m.hasData = false
+		m.issueListInitialized = false
 
 		return m.startFullIndex()
 	}
