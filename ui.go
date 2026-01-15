@@ -172,6 +172,11 @@ type Model struct {
 	expandedDuplicateContent string         // Pre-rendered content for viewport
 	expandedViewport         viewport.Model // Viewport for scrolling expanded content
 
+	// Source issue viewport (left panel in duplicates screen)
+	sourceIssueContent  string         // Pre-rendered content for viewport
+	sourceIssueViewport viewport.Model // Viewport for scrolling source issue
+	leftPanelFocused    bool           // True if left panel has focus (for scrolling)
+
 	// Status message
 	statusMessage     string
 	statusMessageTime time.Time
@@ -855,6 +860,95 @@ func (m *Model) initExpandedViewport() {
 	m.expandedViewport.SetContent(m.expandedDuplicateContent)
 }
 
+// initSourceIssueViewport initializes the viewport for the source issue panel (left pane)
+func (m *Model) initSourceIssueViewport() {
+	if m.selectedIssue == nil {
+		return
+	}
+
+	// Calculate panel width (same logic as in duplicatesView)
+	totalWidth := m.width - 4
+	if totalWidth < 60 {
+		totalWidth = 60
+	}
+	leftWidth := totalWidth * 40 / 100
+
+	// Calculate viewport height (account for panel header, border, and action hints)
+	viewportHeight := m.height - 12
+	if viewportHeight < 5 {
+		viewportHeight = 5
+	}
+
+	// Build the content
+	m.sourceIssueContent = m.buildSourceIssueContent(leftWidth - 4) // Account for panel padding
+
+	// Initialize viewport
+	m.sourceIssueViewport = viewport.New(leftWidth-4, viewportHeight)
+	m.sourceIssueViewport.SetContent(m.sourceIssueContent)
+}
+
+// buildSourceIssueContent generates the full content for the source issue panel
+func (m *Model) buildSourceIssueContent(width int) string {
+	if m.selectedIssue == nil {
+		return ""
+	}
+
+	issue := m.selectedIssue
+	var content strings.Builder
+
+	// Issue title (full, wrapped)
+	issueTitle := wrapText(issue.Title, width)
+	content.WriteString(lipgloss.NewStyle().Bold(true).Render(issueTitle))
+	content.WriteString("\n\n")
+
+	// State badge
+	if issue.State == "open" || issue.State == "OPEN" {
+		content.WriteString(openLabelStyle.Render("● OPEN"))
+	} else {
+		content.WriteString(closedLabelStyle.Render("✗ CLOSED"))
+	}
+	content.WriteString("\n\n")
+
+	// Labels (show all)
+	if len(issue.Labels) > 0 {
+		content.WriteString(metaStyle.Render("Labels: "))
+		for i, label := range issue.Labels {
+			if i > 0 {
+				content.WriteString(" ")
+			}
+			content.WriteString(labelStyle.Render(label))
+		}
+		content.WriteString("\n\n")
+	}
+
+	// Metadata
+	if issue.Author != "" {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Author: @%s", issue.Author)))
+		content.WriteString("\n")
+	}
+	if !issue.CreatedAt.IsZero() {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Created: %s", issue.CreatedAt.Format("Jan 2, 2006"))))
+		content.WriteString("\n")
+	}
+	if issue.CommentCount > 0 {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments: %d", issue.CommentCount)))
+		content.WriteString("\n")
+	}
+	content.WriteString("\n")
+
+	// Full body (word wrapped, no truncation)
+	content.WriteString(metaStyle.Render("Description:"))
+	content.WriteString("\n")
+	if issue.Body != "" {
+		bodyWrapped := wrapText(issue.Body, width)
+		content.WriteString(bodyPreviewStyle.Render(bodyWrapped))
+	} else {
+		content.WriteString(metaStyle.Render("(No description)"))
+	}
+
+	return content.String()
+}
+
 // Update handles messages
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.err != nil {
@@ -878,7 +972,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.issueList, cmd = m.issueList.Update(msg)
 			return m, cmd
 		case showDuplicatesScreen:
-			// If viewing expanded duplicate, pass keys to viewport for scrolling
+			// If left panel is focused, pass keys to source issue viewport
+			if m.leftPanelFocused {
+				var cmd tea.Cmd
+				m.sourceIssueViewport, cmd = m.sourceIssueViewport.Update(msg)
+				return m, cmd
+			}
+			// If viewing expanded duplicate, pass keys to expanded viewport for scrolling
 			if m.expandedDuplicate != nil {
 				var cmd tea.Cmd
 				m.expandedViewport, cmd = m.expandedViewport.Update(msg)
@@ -1000,7 +1100,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.currentScreen == showDuplicatesScreen {
 			m.resultsList.SetSize(msg.Width/2, msg.Height-8) // Half width for split panel
-			// Reinitialize viewport if expanded (to handle new dimensions)
+			// Reinitialize viewports to handle new dimensions
+			m.initSourceIssueViewport()
 			if m.expandedDuplicate != nil {
 				m.initExpandedViewport()
 			}
@@ -1034,6 +1135,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.duplicates = msg.duplicates
 		m.resultsList = m.createResultsList(msg.duplicates)
 		m.currentScreen = showDuplicatesScreen
+		m.leftPanelFocused = false  // Start with right panel (duplicates list) focused
+		m.initSourceIssueViewport() // Initialize source issue viewport
 		return m, nil
 
 	case refreshRequestMsg:
@@ -1197,7 +1300,17 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "tab":
-		// Cycle filter mode: all -> open -> closed -> all
+		// In duplicates screen: switch focus between left and right panels
+		if m.currentScreen == showDuplicatesScreen {
+			m.leftPanelFocused = !m.leftPanelFocused
+			if m.leftPanelFocused {
+				m.setStatusMessage("Focus: Source Issue (left panel)")
+			} else {
+				m.setStatusMessage("Focus: Duplicates (right panel)")
+			}
+			return m, nil
+		}
+		// In issue selection screen: cycle filter mode
 		if m.currentScreen == selectIssueScreen {
 			m.filterMode = m.filterMode.Next()
 			m.refreshIssueListForced() // User explicitly changed view, force update
@@ -1634,9 +1747,9 @@ func (m *Model) duplicatesView() string {
 	// Action hints at the bottom (different hints based on expanded state)
 	content.WriteString("\n")
 	if m.expandedDuplicate != nil {
-		content.WriteString(actionHintStyle.Render("  j/k:scroll  d:mark duplicate  C:comment  x:close  o:open  y:copy URL  enter/esc:back"))
+		content.WriteString(actionHintStyle.Render("  tab:switch panel  j/k:scroll  d:mark dup  C:comment  x:close  o:open  y:copy  enter/esc:back"))
 	} else {
-		content.WriteString(actionHintStyle.Render("  enter:expand  d:mark duplicate  C:add comment  x:close  o:open  y:copy URL  esc:back"))
+		content.WriteString(actionHintStyle.Render("  tab:switch panel  enter:expand  d:mark dup  C:comment  x:close  o:open  y:copy  esc:back"))
 	}
 
 	return lipgloss.NewStyle().
@@ -1644,90 +1757,53 @@ func (m *Model) duplicatesView() string {
 		Render(content.String())
 }
 
-// renderSourceIssuePanel renders the left panel with source issue details
+// renderSourceIssuePanel renders the left panel with source issue details (scrollable)
 func (m *Model) renderSourceIssuePanel(width int) string {
 	if m.selectedIssue == nil {
 		return ""
 	}
 
 	issue := m.selectedIssue
-	var content strings.Builder
+	var panel strings.Builder
 
-	// Title
+	// Title with focus indicator
+	focusIndicator := ""
+	if m.leftPanelFocused {
+		focusIndicator = " ◀"
+	}
+
+	// Show scroll indicator if content is scrollable
+	scrollInfo := ""
+	if m.sourceIssueViewport.TotalLineCount() > m.sourceIssueViewport.VisibleLineCount() {
+		scrollPercent := m.sourceIssueViewport.ScrollPercent() * 100
+		scrollInfo = metaStyle.Render(fmt.Sprintf(" [%.0f%%]", scrollPercent))
+	}
+
 	title := panelTitleStyle.Render(fmt.Sprintf("Source Issue #%d", issue.Number))
-	content.WriteString(title)
-	content.WriteString("\n")
+	panel.WriteString(title)
+	panel.WriteString(scrollInfo)
+	panel.WriteString(focusIndicator)
+	panel.WriteString("\n")
 
-	// Issue title (truncate if needed)
-	issueTitle := issue.Title
-	if len(issueTitle) > width-4 {
-		issueTitle = issueTitle[:width-7] + "..."
-	}
-	content.WriteString(lipgloss.NewStyle().Bold(true).Render(issueTitle))
-	content.WriteString("\n\n")
-
-	// State badge
-	if issue.State == "open" || issue.State == "OPEN" {
-		content.WriteString(openLabelStyle.Render("● OPEN"))
-	} else {
-		content.WriteString(closedLabelStyle.Render("✗ CLOSED"))
-	}
-	content.WriteString("\n\n")
-
-	// Labels
-	if len(issue.Labels) > 0 {
-		content.WriteString(metaStyle.Render("Labels: "))
-		for i, label := range issue.Labels {
-			if i > 0 {
-				content.WriteString(" ")
-			}
-			content.WriteString(labelStyle.Render(label))
-			if i >= 4 { // Limit to 5 labels
-				content.WriteString(metaStyle.Render(fmt.Sprintf(" +%d more", len(issue.Labels)-5)))
-				break
-			}
-		}
-		content.WriteString("\n\n")
-	}
-
-	// Metadata
-	if issue.Author != "" {
-		content.WriteString(metaStyle.Render(fmt.Sprintf("Author: @%s", issue.Author)))
-		content.WriteString("\n")
-	}
-	if !issue.CreatedAt.IsZero() {
-		content.WriteString(metaStyle.Render(fmt.Sprintf("Created: %s", issue.CreatedAt.Format("Jan 2, 2006"))))
-		content.WriteString("\n")
-	}
-	if issue.CommentCount > 0 {
-		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments: %d", issue.CommentCount)))
-		content.WriteString("\n")
-	}
-	content.WriteString("\n")
-
-	// Body preview
-	content.WriteString(metaStyle.Render("Description:"))
-	content.WriteString("\n")
-	bodyPreview := issue.Body
-	maxBodyLen := (width - 4) * 6 // ~6 lines of body
-	if len(bodyPreview) > maxBodyLen {
-		bodyPreview = bodyPreview[:maxBodyLen] + "..."
-	}
-	// Word wrap the body
-	bodyPreview = wrapText(bodyPreview, width-4)
-	content.WriteString(bodyPreviewStyle.Render(bodyPreview))
+	// Add the scrollable viewport content
+	panel.WriteString(m.sourceIssueViewport.View())
 
 	// Apply panel border
-	return panelBorderStyle.Width(width).Render(content.String())
+	return panelBorderStyle.Width(width).Render(panel.String())
 }
 
 // renderDuplicatesPanel renders the right panel with duplicate candidates
 func (m *Model) renderDuplicatesPanel(width int) string {
 	var content strings.Builder
 
-	// Title with count
+	// Title with count and focus indicator
+	focusIndicator := ""
+	if !m.leftPanelFocused {
+		focusIndicator = " ◀"
+	}
 	title := panelTitleStyle.Render(fmt.Sprintf("Potential Duplicates (%d)", len(m.duplicates)))
 	content.WriteString(title)
+	content.WriteString(focusIndicator)
 	content.WriteString("\n")
 
 	if len(m.duplicates) == 0 {
@@ -1834,6 +1910,12 @@ func (m *Model) renderExpandedDuplicatePanel(width int) string {
 	var panel strings.Builder
 	dup := m.expandedDuplicate
 
+	// Focus indicator (expanded view is always on right side)
+	focusIndicator := ""
+	if !m.leftPanelFocused {
+		focusIndicator = " ◀"
+	}
+
 	// Title with similarity score
 	var simStyle lipgloss.Style
 	if dup.Score > 0.7 {
@@ -1849,6 +1931,7 @@ func (m *Model) renderExpandedDuplicatePanel(width int) string {
 	panel.WriteString("  ")
 	panel.WriteString(simStyle.Render(dup.MatchScore))
 	panel.WriteString(scrollInfo)
+	panel.WriteString(focusIndicator)
 	panel.WriteString("\n")
 
 	// Add the scrollable viewport content
@@ -1986,8 +2069,9 @@ func (m *Model) helpView() string {
 		{"y", "Copy issue URL to clipboard"},
 		{"", ""},
 		{"Duplicate Actions (in duplicates view)", ""},
+		{"Tab", "Switch focus between left/right panels"},
 		{"Enter", "Expand/collapse duplicate details"},
-		{"↑/↓ or j/k", "Scroll in expanded view"},
+		{"↑/↓ or j/k", "Scroll in focused panel"},
 		{"d", "Mark selected as duplicate (add label)"},
 		{"C", "Add comment linking to source issue"},
 		{"x", "Close selected duplicate issue"},
