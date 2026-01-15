@@ -41,6 +41,55 @@ var (
 	helpStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#666666")).
 			Margin(1, 2)
+
+	// Panel styles for split view
+	panelBorderStyle = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(lipgloss.Color("#444444")).
+				Padding(0, 1)
+
+	panelTitleStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("#00AAFF")).
+			MarginBottom(1)
+
+	labelStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#FFFFFF")).
+			Background(lipgloss.Color("#555555")).
+			Padding(0, 1).
+			MarginRight(1)
+
+	openLabelStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#FFFFFF")).
+			Background(lipgloss.Color("#238636")).
+			Padding(0, 1).
+			MarginRight(1)
+
+	closedLabelStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#FFFFFF")).
+				Background(lipgloss.Color("#8957e5")).
+				Padding(0, 1).
+				MarginRight(1)
+
+	metaStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#888888"))
+
+	bodyPreviewStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#AAAAAA"))
+
+	similarityHighStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#238636")).
+				Bold(true)
+
+	similarityMedStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#d29922"))
+
+	similarityLowStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#888888"))
+
+	actionHintStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#666666")).
+			Italic(true)
 )
 
 // progressTickMsg is sent periodically to check for background progress
@@ -61,6 +110,10 @@ type Model struct {
 	// UI state
 	currentScreen  screen
 	showHelpScreen bool
+
+	// Window dimensions
+	width  int
+	height int
 
 	// Filter state
 	filterMode  FilterMode
@@ -142,6 +195,8 @@ func NewModel() (*Model, error) {
 		client:         client,
 		currentScreen:  loadingScreen,
 		filterMode:     FilterOpen, // Default to showing open issues
+		width:          defaultWidth,
+		height:         defaultHeight,
 		spinner:        spinner.New(spinner.WithSpinner(spinner.Dot)),
 		showHelpScreen: false,
 		help:           help.New(),
@@ -277,6 +332,82 @@ func (m *Model) copyIssueURL() tea.Cmd {
 			return statusMessageMsg{Message: fmt.Sprintf("Copied URL for #%d", number)}
 		}
 		return nil
+	}
+}
+
+// getSelectedDuplicate returns the currently selected duplicate issue number
+func (m *Model) getSelectedDuplicate() int {
+	if m.currentScreen != showDuplicatesScreen {
+		return 0
+	}
+	if len(m.duplicates) == 0 {
+		return 0
+	}
+	idx := m.resultsList.Index()
+	if idx >= 0 && idx < len(m.duplicates) {
+		return m.duplicates[idx].Issue.Number
+	}
+	return 0
+}
+
+// markAsDuplicate adds a "duplicate" label to the selected issue
+func (m *Model) markAsDuplicate() tea.Cmd {
+	return func() tea.Msg {
+		dupNumber := m.getSelectedDuplicate()
+		if dupNumber == 0 {
+			return statusMessageMsg{Message: "No duplicate selected"}
+		}
+
+		// Use "duplicate" as the default label name
+		labelName := "duplicate"
+
+		err := m.client.AddLabelToIssue(m.owner, m.repo, dupNumber, labelName)
+		if err != nil {
+			return statusMessageMsg{Message: fmt.Sprintf("Failed to add label: %v", err)}
+		}
+
+		return statusMessageMsg{Message: fmt.Sprintf("Marked #%d as duplicate", dupNumber)}
+	}
+}
+
+// addDuplicateComment adds a comment to the duplicate linking to the source issue
+func (m *Model) addDuplicateComment() tea.Cmd {
+	return func() tea.Msg {
+		dupNumber := m.getSelectedDuplicate()
+		if dupNumber == 0 {
+			return statusMessageMsg{Message: "No duplicate selected"}
+		}
+
+		if m.selectedIssue == nil {
+			return statusMessageMsg{Message: "No source issue"}
+		}
+
+		sourceNumber := m.selectedIssue.Number
+		comment := fmt.Sprintf("This issue appears to be a duplicate of #%d.", sourceNumber)
+
+		err := m.client.AddCommentToIssue(m.owner, m.repo, dupNumber, comment)
+		if err != nil {
+			return statusMessageMsg{Message: fmt.Sprintf("Failed to add comment: %v", err)}
+		}
+
+		return statusMessageMsg{Message: fmt.Sprintf("Added comment to #%d linking to #%d", dupNumber, sourceNumber)}
+	}
+}
+
+// closeSelectedIssue closes the selected duplicate issue
+func (m *Model) closeSelectedIssue() tea.Cmd {
+	return func() tea.Msg {
+		dupNumber := m.getSelectedDuplicate()
+		if dupNumber == 0 {
+			return statusMessageMsg{Message: "No duplicate selected"}
+		}
+
+		err := m.client.CloseIssue(m.owner, m.repo, dupNumber)
+		if err != nil {
+			return statusMessageMsg{Message: fmt.Sprintf("Failed to close issue: %v", err)}
+		}
+
+		return statusMessageMsg{Message: fmt.Sprintf("Closed issue #%d", dupNumber)}
 	}
 }
 
@@ -525,10 +656,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
 		if m.currentScreen == selectIssueScreen {
 			m.issueList.SetSize(msg.Width, msg.Height-5)
 		} else if m.currentScreen == showDuplicatesScreen {
-			m.resultsList.SetSize(msg.Width, msg.Height-5)
+			m.resultsList.SetSize(msg.Width/2, msg.Height-8) // Half width for split panel
 		}
 		return m, nil
 
@@ -735,6 +868,27 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.setStatusMessage("Clearing cache...")
 		return m, m.clearCache()
 
+	case "d":
+		// Mark selected duplicate as duplicate (add label)
+		if m.currentScreen == showDuplicatesScreen {
+			return m, m.markAsDuplicate()
+		}
+		return m, nil
+
+	case "C":
+		// Add comment linking to source issue
+		if m.currentScreen == showDuplicatesScreen {
+			return m, m.addDuplicateComment()
+		}
+		return m, nil
+
+	case "x":
+		// Close the selected duplicate issue
+		if m.currentScreen == showDuplicatesScreen {
+			return m, m.closeSelectedIssue()
+		}
+		return m, nil
+
 	case "esc":
 		if m.currentScreen == showDuplicatesScreen {
 			m.currentScreen = selectIssueScreen
@@ -938,28 +1092,245 @@ func (m *Model) issueListView() string {
 		Render(content.String())
 }
 
-// duplicatesView shows duplicate results
+// duplicatesView shows duplicate results with split panel layout
 func (m *Model) duplicatesView() string {
 	var content strings.Builder
 
-	if m.selectedIssue != nil {
-		content.WriteString(headerStyle.Render(
-			fmt.Sprintf("Selected Issue: #%d - %s", m.selectedIssue.Number, m.selectedIssue.Title)))
-	}
+	// Header
+	content.WriteString(headerStyle.Render("gh-ddupes - Duplicate Finder"))
 	content.WriteString("\n")
 	content.WriteString(statusStyle.Render(m.statusBar()))
 	content.WriteString("\n")
 
-	if len(m.duplicates) == 0 {
-		content.WriteString(errorStyle.Render(
-			fmt.Sprintf("No duplicates found for #%d", m.selectedIssue.Number)))
-	} else {
-		content.WriteString(m.resultsList.View())
+	if m.selectedIssue == nil {
+		content.WriteString(errorStyle.Render("No issue selected"))
+		return content.String()
 	}
 
+	// Calculate panel widths
+	totalWidth := m.width - 4 // Account for margins
+	if totalWidth < 60 {
+		totalWidth = 60
+	}
+	leftWidth := totalWidth * 40 / 100  // 40% for source issue
+	rightWidth := totalWidth * 58 / 100 // 58% for duplicates (2% gap)
+
+	// Build left panel (source issue details)
+	leftPanel := m.renderSourceIssuePanel(leftWidth)
+
+	// Build right panel (duplicates list)
+	rightPanel := m.renderDuplicatesPanel(rightWidth)
+
+	// Join panels horizontally
+	panels := lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, "  ", rightPanel)
+	content.WriteString(panels)
+
+	// Action hints at the bottom
+	content.WriteString("\n")
+	content.WriteString(actionHintStyle.Render("  d:mark duplicate  C:add comment  x:close issue  o:open in browser  y:copy URL  esc:back"))
+
 	return lipgloss.NewStyle().
-		Margin(0, 2).
+		Margin(0, 1).
 		Render(content.String())
+}
+
+// renderSourceIssuePanel renders the left panel with source issue details
+func (m *Model) renderSourceIssuePanel(width int) string {
+	if m.selectedIssue == nil {
+		return ""
+	}
+
+	issue := m.selectedIssue
+	var content strings.Builder
+
+	// Title
+	title := panelTitleStyle.Render(fmt.Sprintf("Source Issue #%d", issue.Number))
+	content.WriteString(title)
+	content.WriteString("\n")
+
+	// Issue title (truncate if needed)
+	issueTitle := issue.Title
+	if len(issueTitle) > width-4 {
+		issueTitle = issueTitle[:width-7] + "..."
+	}
+	content.WriteString(lipgloss.NewStyle().Bold(true).Render(issueTitle))
+	content.WriteString("\n\n")
+
+	// State badge
+	if issue.State == "open" || issue.State == "OPEN" {
+		content.WriteString(openLabelStyle.Render("● OPEN"))
+	} else {
+		content.WriteString(closedLabelStyle.Render("✗ CLOSED"))
+	}
+	content.WriteString("\n\n")
+
+	// Labels
+	if len(issue.Labels) > 0 {
+		content.WriteString(metaStyle.Render("Labels: "))
+		for i, label := range issue.Labels {
+			if i > 0 {
+				content.WriteString(" ")
+			}
+			content.WriteString(labelStyle.Render(label))
+			if i >= 4 { // Limit to 5 labels
+				content.WriteString(metaStyle.Render(fmt.Sprintf(" +%d more", len(issue.Labels)-5)))
+				break
+			}
+		}
+		content.WriteString("\n\n")
+	}
+
+	// Metadata
+	if issue.Author != "" {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Author: @%s", issue.Author)))
+		content.WriteString("\n")
+	}
+	if !issue.CreatedAt.IsZero() {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Created: %s", issue.CreatedAt.Format("Jan 2, 2006"))))
+		content.WriteString("\n")
+	}
+	if issue.CommentCount > 0 {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments: %d", issue.CommentCount)))
+		content.WriteString("\n")
+	}
+	content.WriteString("\n")
+
+	// Body preview
+	content.WriteString(metaStyle.Render("Description:"))
+	content.WriteString("\n")
+	bodyPreview := issue.Body
+	maxBodyLen := (width - 4) * 6 // ~6 lines of body
+	if len(bodyPreview) > maxBodyLen {
+		bodyPreview = bodyPreview[:maxBodyLen] + "..."
+	}
+	// Word wrap the body
+	bodyPreview = wrapText(bodyPreview, width-4)
+	content.WriteString(bodyPreviewStyle.Render(bodyPreview))
+
+	// Apply panel border
+	return panelBorderStyle.Width(width).Render(content.String())
+}
+
+// renderDuplicatesPanel renders the right panel with duplicate candidates
+func (m *Model) renderDuplicatesPanel(width int) string {
+	var content strings.Builder
+
+	// Title with count
+	title := panelTitleStyle.Render(fmt.Sprintf("Potential Duplicates (%d)", len(m.duplicates)))
+	content.WriteString(title)
+	content.WriteString("\n")
+
+	if len(m.duplicates) == 0 {
+		content.WriteString(metaStyle.Render("No potential duplicates found."))
+		return panelBorderStyle.Width(width).Render(content.String())
+	}
+
+	// Render each duplicate
+	for i, dup := range m.duplicates {
+		if i >= 10 { // Limit display to 10 items
+			content.WriteString(metaStyle.Render(fmt.Sprintf("\n  ... and %d more", len(m.duplicates)-10)))
+			break
+		}
+
+		// Selection indicator
+		isSelected := i == m.resultsList.Index()
+		prefix := "  "
+		if isSelected {
+			prefix = "▸ "
+		}
+
+		// Issue number and similarity
+		simScore := dup.Score
+		var simStyle lipgloss.Style
+		if simScore > 0.7 {
+			simStyle = similarityHighStyle
+		} else if simScore > 0.4 {
+			simStyle = similarityMedStyle
+		} else {
+			simStyle = similarityLowStyle
+		}
+
+		// State icon
+		stateIcon := "●"
+		if dup.Issue.State == "closed" || dup.Issue.State == "CLOSED" {
+			stateIcon = "✗"
+		}
+
+		// Build the line
+		line := fmt.Sprintf("%s%s #%d", prefix, stateIcon, dup.Issue.Number)
+		content.WriteString(line)
+		content.WriteString(" ")
+		content.WriteString(simStyle.Render(dup.MatchScore))
+		content.WriteString("\n")
+
+		// Title (truncated)
+		titleLine := dup.Issue.Title
+		maxTitleLen := width - 8
+		if len(titleLine) > maxTitleLen {
+			titleLine = titleLine[:maxTitleLen-3] + "..."
+		}
+		if isSelected {
+			content.WriteString(lipgloss.NewStyle().Bold(true).Render("    " + titleLine))
+		} else {
+			content.WriteString("    " + titleLine)
+		}
+		content.WriteString("\n")
+
+		// Labels (condensed)
+		if len(dup.Issue.Labels) > 0 && isSelected {
+			content.WriteString("    ")
+			for j, label := range dup.Issue.Labels {
+				if j > 2 {
+					content.WriteString(metaStyle.Render(fmt.Sprintf("+%d", len(dup.Issue.Labels)-3)))
+					break
+				}
+				content.WriteString(labelStyle.Render(label))
+				content.WriteString(" ")
+			}
+			content.WriteString("\n")
+		}
+
+		if i < len(m.duplicates)-1 && i < 9 {
+			content.WriteString("\n")
+		}
+	}
+
+	return panelBorderStyle.Width(width).Render(content.String())
+}
+
+// wrapText wraps text to the specified width
+func wrapText(text string, width int) string {
+	if width <= 0 {
+		return text
+	}
+
+	var result strings.Builder
+	lines := strings.Split(text, "\n")
+
+	for i, line := range lines {
+		if i > 0 {
+			result.WriteString("\n")
+		}
+
+		// Simple word wrapping
+		words := strings.Fields(line)
+		lineLen := 0
+		for j, word := range words {
+			wordLen := len(word)
+			if lineLen+wordLen+1 > width && lineLen > 0 {
+				result.WriteString("\n")
+				lineLen = 0
+			}
+			if j > 0 && lineLen > 0 {
+				result.WriteString(" ")
+				lineLen++
+			}
+			result.WriteString(word)
+			lineLen += wordLen
+		}
+	}
+
+	return result.String()
 }
 
 // helpView shows the help screen
@@ -989,6 +1360,11 @@ func (m *Model) helpView() string {
 		{"Enter", "Find duplicates for selected issue"},
 		{"o", "Open issue in browser"},
 		{"y", "Copy issue URL to clipboard"},
+		{"", ""},
+		{"Duplicate Actions (in duplicates view)", ""},
+		{"d", "Mark selected as duplicate (add label)"},
+		{"C", "Add comment linking to source issue"},
+		{"x", "Close selected duplicate issue"},
 		{"", ""},
 		{"Refresh", ""},
 		{"r", "Refresh open issues (background)"},

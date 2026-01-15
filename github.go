@@ -339,3 +339,332 @@ func joinNotEmpty(sep string, parts ...string) string {
 	}
 	return result
 }
+
+// GraphQL mutations for issue actions
+
+// Mutation to add a label to an issue
+const addLabelMutation = `
+mutation AddLabel($issueId: ID!, $labelIds: [ID!]!) {
+  addLabelsToLabelable(input: {labelableId: $issueId, labelIds: $labelIds}) {
+    labelable {
+      ... on Issue {
+        number
+      }
+    }
+  }
+}
+`
+
+// Mutation to add a comment to an issue
+const addCommentMutation = `
+mutation AddComment($issueId: ID!, $body: String!) {
+  addComment(input: {subjectId: $issueId, body: $body}) {
+    commentEdge {
+      node {
+        id
+      }
+    }
+  }
+}
+`
+
+// Mutation to close an issue
+const closeIssueMutation = `
+mutation CloseIssue($issueId: ID!) {
+  closeIssue(input: {issueId: $issueId}) {
+    issue {
+      number
+      state
+    }
+  }
+}
+`
+
+// Query to get issue and label node IDs
+const issueNodeIDQuery = `
+query GetIssueNodeID($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      id
+      number
+    }
+  }
+}
+`
+
+// Query to get or create a label
+const labelNodeIDQuery = `
+query GetLabelNodeID($owner: String!, $name: String!, $labelName: String!) {
+  repository(owner: $owner, name: $name) {
+    label(name: $labelName) {
+      id
+      name
+    }
+  }
+}
+`
+
+// Mutation to create a label if it doesn't exist
+const createLabelMutation = `
+mutation CreateLabel($repoId: ID!, $name: String!, $color: String!, $description: String) {
+  createLabel(input: {repositoryId: $repoId, name: $name, color: $color, description: $description}) {
+    label {
+      id
+      name
+    }
+  }
+}
+`
+
+// Query to get repository node ID
+const repoNodeIDQuery = `
+query GetRepoNodeID($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    id
+  }
+}
+`
+
+// IssueNodeIDResponse for getting issue ID
+type IssueNodeIDResponse struct {
+	Repository struct {
+		Issue struct {
+			ID     string
+			Number int
+		}
+	}
+}
+
+// LabelNodeIDResponse for getting label ID
+type LabelNodeIDResponse struct {
+	Repository struct {
+		Label *struct {
+			ID   string
+			Name string
+		}
+	}
+}
+
+// RepoNodeIDResponse for getting repo ID
+type RepoNodeIDResponse struct {
+	Repository struct {
+		ID string
+	}
+}
+
+// CreateLabelResponse for create label mutation
+type CreateLabelResponse struct {
+	CreateLabel struct {
+		Label struct {
+			ID   string
+			Name string
+		}
+	}
+}
+
+// AddLabelResponse for add label mutation
+type AddLabelResponse struct {
+	AddLabelsToLabelable struct {
+		Labelable struct {
+			Number int
+		}
+	}
+}
+
+// AddCommentResponse for add comment mutation
+type AddCommentResponse struct {
+	AddComment struct {
+		CommentEdge struct {
+			Node struct {
+				ID string
+			}
+		}
+	}
+}
+
+// CloseIssueResponse for close issue mutation
+type CloseIssueResponse struct {
+	CloseIssue struct {
+		Issue struct {
+			Number int
+			State  string
+		}
+	}
+}
+
+// GetIssueNodeID returns the GraphQL node ID for an issue
+func (c *GitHubClient) GetIssueNodeID(owner, repo string, number int) (string, error) {
+	variables := map[string]interface{}{
+		"owner":  owner,
+		"name":   repo,
+		"number": number,
+	}
+
+	resp, err := withRetry(func() (*IssueNodeIDResponse, error) {
+		var response IssueNodeIDResponse
+		if err := c.client.Do(issueNodeIDQuery, variables, &response); err != nil {
+			return nil, fmt.Errorf("getting issue node ID: %w", err)
+		}
+		return &response, nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	if resp.Repository.Issue.ID == "" {
+		return "", fmt.Errorf("issue #%d not found", number)
+	}
+
+	return resp.Repository.Issue.ID, nil
+}
+
+// GetRepoNodeID returns the GraphQL node ID for a repository
+func (c *GitHubClient) GetRepoNodeID(owner, repo string) (string, error) {
+	variables := map[string]interface{}{
+		"owner": owner,
+		"name":  repo,
+	}
+
+	resp, err := withRetry(func() (*RepoNodeIDResponse, error) {
+		var response RepoNodeIDResponse
+		if err := c.client.Do(repoNodeIDQuery, variables, &response); err != nil {
+			return nil, fmt.Errorf("getting repo node ID: %w", err)
+		}
+		return &response, nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	return resp.Repository.ID, nil
+}
+
+// GetOrCreateLabel gets a label's node ID, creating it if it doesn't exist
+func (c *GitHubClient) GetOrCreateLabel(owner, repo, labelName, color, description string) (string, error) {
+	// First, try to get existing label
+	variables := map[string]interface{}{
+		"owner":     owner,
+		"name":      repo,
+		"labelName": labelName,
+	}
+
+	resp, err := withRetry(func() (*LabelNodeIDResponse, error) {
+		var response LabelNodeIDResponse
+		if err := c.client.Do(labelNodeIDQuery, variables, &response); err != nil {
+			return nil, fmt.Errorf("getting label node ID: %w", err)
+		}
+		return &response, nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	// If label exists, return its ID
+	if resp.Repository.Label != nil {
+		return resp.Repository.Label.ID, nil
+	}
+
+	// Label doesn't exist, create it
+	repoID, err := c.GetRepoNodeID(owner, repo)
+	if err != nil {
+		return "", fmt.Errorf("getting repo ID for label creation: %w", err)
+	}
+
+	createVars := map[string]interface{}{
+		"repoId":      repoID,
+		"name":        labelName,
+		"color":       color,
+		"description": description,
+	}
+
+	createResp, err := withRetry(func() (*CreateLabelResponse, error) {
+		var response CreateLabelResponse
+		if err := c.client.Do(createLabelMutation, createVars, &response); err != nil {
+			return nil, fmt.Errorf("creating label: %w", err)
+		}
+		return &response, nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	return createResp.CreateLabel.Label.ID, nil
+}
+
+// AddLabelToIssue adds a label to an issue
+func (c *GitHubClient) AddLabelToIssue(owner, repo string, issueNumber int, labelName string) error {
+	// Get issue node ID
+	issueID, err := c.GetIssueNodeID(owner, repo, issueNumber)
+	if err != nil {
+		return fmt.Errorf("getting issue ID: %w", err)
+	}
+
+	// Get or create label (using a purple color for "duplicate")
+	labelID, err := c.GetOrCreateLabel(owner, repo, labelName, "cfd3d7", "This issue is a duplicate")
+	if err != nil {
+		return fmt.Errorf("getting/creating label: %w", err)
+	}
+
+	// Add label to issue
+	variables := map[string]interface{}{
+		"issueId":  issueID,
+		"labelIds": []string{labelID},
+	}
+
+	_, err = withRetry(func() (*AddLabelResponse, error) {
+		var response AddLabelResponse
+		if err := c.client.Do(addLabelMutation, variables, &response); err != nil {
+			return nil, fmt.Errorf("adding label: %w", err)
+		}
+		return &response, nil
+	})
+
+	return err
+}
+
+// AddCommentToIssue adds a comment to an issue
+func (c *GitHubClient) AddCommentToIssue(owner, repo string, issueNumber int, body string) error {
+	// Get issue node ID
+	issueID, err := c.GetIssueNodeID(owner, repo, issueNumber)
+	if err != nil {
+		return fmt.Errorf("getting issue ID: %w", err)
+	}
+
+	variables := map[string]interface{}{
+		"issueId": issueID,
+		"body":    body,
+	}
+
+	_, err = withRetry(func() (*AddCommentResponse, error) {
+		var response AddCommentResponse
+		if err := c.client.Do(addCommentMutation, variables, &response); err != nil {
+			return nil, fmt.Errorf("adding comment: %w", err)
+		}
+		return &response, nil
+	})
+
+	return err
+}
+
+// CloseIssue closes an issue
+func (c *GitHubClient) CloseIssue(owner, repo string, issueNumber int) error {
+	// Get issue node ID
+	issueID, err := c.GetIssueNodeID(owner, repo, issueNumber)
+	if err != nil {
+		return fmt.Errorf("getting issue ID: %w", err)
+	}
+
+	variables := map[string]interface{}{
+		"issueId": issueID,
+	}
+
+	_, err = withRetry(func() (*CloseIssueResponse, error) {
+		var response CloseIssueResponse
+		if err := c.client.Do(closeIssueMutation, variables, &response); err != nil {
+			return nil, fmt.Errorf("closing issue: %w", err)
+		}
+		return &response, nil
+	})
+
+	return err
+}
