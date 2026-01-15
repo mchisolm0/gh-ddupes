@@ -338,41 +338,50 @@ func (m *Model) refreshIssueListWithDefer(checkDefer bool) {
 		return
 	}
 
-	// Check if we should defer the update
-	if checkDefer && m.shouldDeferListUpdate() {
+	// Check if list has been initialized (first load needs to create, not update)
+	// We use hasData as the indicator since it's set after first successful list creation
+	listInitialized := m.hasData
+
+	// Check if we should defer the update (only if list exists)
+	if checkDefer && listInitialized && m.shouldDeferListUpdate() {
 		m.hasPendingUpdate = true
 		log.Printf("Deferring list update: user is interacting (filter state: %v, index: %d)",
 			m.issueList.FilterState(), m.issueList.Index())
 		return
 	}
 
-	// Remember current selection by issue number
-	var selectedNumber int
-	if item, ok := m.issueList.SelectedItem().(IssueItem); ok {
-		selectedNumber = item.issue.Number
-	}
-	prevIndex := m.issueList.Index()
-
-	// Convert to items
-	items := make([]list.Item, len(issues))
-	for i, issue := range issues {
-		items[i] = IssueItem{issue: issue}
-	}
-
-	// Update items using SetItems (this resets filter state but preserves other settings)
-	m.issueList.SetItems(items)
-
-	// Restore selection by finding the same issue number
-	if selectedNumber > 0 {
-		for i, item := range items {
-			if ii, ok := item.(IssueItem); ok && ii.issue.Number == selectedNumber {
-				m.issueList.Select(i)
-				break
-			}
+	// If list not initialized, create it; otherwise update in place
+	if !listInitialized {
+		m.issueList = m.createIssueList(issues)
+	} else {
+		// Remember current selection by issue number
+		var selectedNumber int
+		if item, ok := m.issueList.SelectedItem().(IssueItem); ok {
+			selectedNumber = item.issue.Number
 		}
-	} else if prevIndex > 0 && prevIndex < len(items) {
-		// If we couldn't find by number, try to keep same position
-		m.issueList.Select(prevIndex)
+		prevIndex := m.issueList.Index()
+
+		// Convert to items
+		items := make([]list.Item, len(issues))
+		for i, issue := range issues {
+			items[i] = IssueItem{issue: issue}
+		}
+
+		// Update items using SetItems (this resets filter state but preserves other settings)
+		m.issueList.SetItems(items)
+
+		// Restore selection by finding the same issue number
+		if selectedNumber > 0 {
+			for i, item := range items {
+				if ii, ok := item.(IssueItem); ok && ii.issue.Number == selectedNumber {
+					m.issueList.Select(i)
+					break
+				}
+			}
+		} else if prevIndex > 0 && prevIndex < len(items) {
+			// If we couldn't find by number, try to keep same position
+			m.issueList.Select(prevIndex)
+		}
 	}
 
 	m.hasData = true
