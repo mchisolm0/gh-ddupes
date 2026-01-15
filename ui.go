@@ -166,6 +166,9 @@ type Model struct {
 	isEnteringIssueNumber bool
 	issueNumberInput      string
 
+	// Expanded duplicate view (in duplicates screen)
+	expandedDuplicate *DuplicateResult
+
 	// Status message
 	statusMessage     string
 	statusMessageTime time.Time
@@ -1282,8 +1285,15 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "esc":
 		if m.currentScreen == showDuplicatesScreen {
+			// If viewing expanded duplicate, go back to list
+			if m.expandedDuplicate != nil {
+				m.expandedDuplicate = nil
+				return m, nil
+			}
+			// Otherwise, go back to issue selection
 			m.currentScreen = selectIssueScreen
 			m.selectedIssue = nil
+			m.expandedDuplicate = nil // Clear just in case
 			// Apply any pending updates when returning to issue list
 			if m.hasPendingUpdate {
 				m.loadIssuesFromCache()
@@ -1314,6 +1324,19 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.findDuplicates(item.issue),
 				)
 			}
+		} else if m.currentScreen == showDuplicatesScreen {
+			// Toggle expanded view for selected duplicate
+			if m.expandedDuplicate != nil {
+				// Already expanded, collapse back to list
+				m.expandedDuplicate = nil
+			} else if len(m.duplicates) > 0 {
+				// Expand the selected duplicate
+				idx := m.resultsList.Index()
+				if idx >= 0 && idx < len(m.duplicates) {
+					m.expandedDuplicate = &m.duplicates[idx]
+				}
+			}
+			return m, nil
 		}
 		return m, nil
 	}
@@ -1556,16 +1579,25 @@ func (m *Model) duplicatesView() string {
 	// Build left panel (source issue details)
 	leftPanel := m.renderSourceIssuePanel(leftWidth)
 
-	// Build right panel (duplicates list)
-	rightPanel := m.renderDuplicatesPanel(rightWidth)
+	// Build right panel - either expanded duplicate or list
+	var rightPanel string
+	if m.expandedDuplicate != nil {
+		rightPanel = m.renderExpandedDuplicatePanel(rightWidth)
+	} else {
+		rightPanel = m.renderDuplicatesPanel(rightWidth)
+	}
 
 	// Join panels horizontally
 	panels := lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, "  ", rightPanel)
 	content.WriteString(panels)
 
-	// Action hints at the bottom
+	// Action hints at the bottom (different hints based on expanded state)
 	content.WriteString("\n")
-	content.WriteString(actionHintStyle.Render("  d:mark duplicate  C:add comment  x:close issue  o:open in browser  y:copy URL  esc:back"))
+	if m.expandedDuplicate != nil {
+		content.WriteString(actionHintStyle.Render("  d:mark duplicate  C:add comment  x:close issue  o:open in browser  y:copy URL  enter/esc:back to list"))
+	} else {
+		content.WriteString(actionHintStyle.Render("  enter:expand  d:mark duplicate  C:add comment  x:close  o:open  y:copy URL  esc:back"))
+	}
 
 	return lipgloss.NewStyle().
 		Margin(0, 1).
@@ -1736,6 +1768,95 @@ func (m *Model) renderDuplicatesPanel(width int) string {
 	return panelBorderStyle.Width(width).Render(content.String())
 }
 
+// renderExpandedDuplicatePanel renders a detailed view of the selected duplicate
+func (m *Model) renderExpandedDuplicatePanel(width int) string {
+	if m.expandedDuplicate == nil {
+		return ""
+	}
+
+	dup := m.expandedDuplicate
+	issue := &dup.Issue
+	var content strings.Builder
+
+	// Title with similarity score
+	var simStyle lipgloss.Style
+	if dup.Score > 0.7 {
+		simStyle = similarityHighStyle
+	} else if dup.Score > 0.4 {
+		simStyle = similarityMedStyle
+	} else {
+		simStyle = similarityLowStyle
+	}
+
+	title := panelTitleStyle.Render(fmt.Sprintf("Duplicate #%d", issue.Number))
+	content.WriteString(title)
+	content.WriteString("  ")
+	content.WriteString(simStyle.Render(dup.MatchScore))
+	content.WriteString("\n")
+
+	// Issue title (truncate if needed)
+	issueTitle := issue.Title
+	if len(issueTitle) > width-4 {
+		issueTitle = issueTitle[:width-7] + "..."
+	}
+	content.WriteString(lipgloss.NewStyle().Bold(true).Render(issueTitle))
+	content.WriteString("\n\n")
+
+	// State badge
+	if issue.State == "open" || issue.State == "OPEN" {
+		content.WriteString(openLabelStyle.Render("● OPEN"))
+	} else {
+		content.WriteString(closedLabelStyle.Render("✗ CLOSED"))
+	}
+	content.WriteString("\n\n")
+
+	// Labels
+	if len(issue.Labels) > 0 {
+		content.WriteString(metaStyle.Render("Labels: "))
+		for i, label := range issue.Labels {
+			if i > 0 {
+				content.WriteString(" ")
+			}
+			content.WriteString(labelStyle.Render(label))
+			if i >= 4 { // Limit to 5 labels
+				content.WriteString(metaStyle.Render(fmt.Sprintf(" +%d more", len(issue.Labels)-5)))
+				break
+			}
+		}
+		content.WriteString("\n\n")
+	}
+
+	// Metadata
+	if issue.Author != "" {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Author: @%s", issue.Author)))
+		content.WriteString("\n")
+	}
+	if !issue.CreatedAt.IsZero() {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Created: %s", issue.CreatedAt.Format("Jan 2, 2006"))))
+		content.WriteString("\n")
+	}
+	if issue.CommentCount > 0 {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments: %d", issue.CommentCount)))
+		content.WriteString("\n")
+	}
+	content.WriteString("\n")
+
+	// Body preview (more lines than in source panel since this is the focus)
+	content.WriteString(metaStyle.Render("Description:"))
+	content.WriteString("\n")
+	bodyPreview := issue.Body
+	maxBodyLen := (width - 4) * 10 // ~10 lines of body
+	if len(bodyPreview) > maxBodyLen {
+		bodyPreview = bodyPreview[:maxBodyLen] + "..."
+	}
+	// Word wrap the body
+	bodyPreview = wrapText(bodyPreview, width-4)
+	content.WriteString(bodyPreviewStyle.Render(bodyPreview))
+
+	// Apply panel border
+	return panelBorderStyle.Width(width).Render(content.String())
+}
+
 // wrapText wraps text to the specified width
 func wrapText(text string, width int) string {
 	if width <= 0 {
@@ -1796,11 +1917,12 @@ func (m *Model) helpView() string {
 		{"/", "Search/filter issues"},
 		{"", ""},
 		{"Actions", ""},
-		{"Enter", "Find duplicates for selected issue"},
+		{"Enter", "Find duplicates / Expand duplicate details"},
 		{"o", "Open issue in browser"},
 		{"y", "Copy issue URL to clipboard"},
 		{"", ""},
 		{"Duplicate Actions (in duplicates view)", ""},
+		{"Enter", "Expand/collapse duplicate details"},
 		{"d", "Mark selected as duplicate (add label)"},
 		{"C", "Add comment linking to source issue"},
 		{"x", "Close selected duplicate issue"},
