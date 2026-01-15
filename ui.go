@@ -308,12 +308,11 @@ func (m *Model) checkCacheAndLoad() tea.Cmd {
 		if m.cache.Exists() {
 			log.Println("checkCacheAndLoad: Cache exists, loading...")
 
-			// Load all issues from cache for filtering
-			m.loadIssuesFromCache()
-
-			if len(m.allIssues) > 0 {
-				log.Printf("checkCacheAndLoad: Loaded %d issues from cache (%d open, %d closed)",
-					len(m.allIssues), m.openCount, m.closedCount)
+			cachedIssues, err := m.cache.GetIssues()
+			if err != nil {
+				log.Printf("checkCacheAndLoad: Error loading cache: %v", err)
+			} else if len(cachedIssues) > 0 {
+				log.Printf("checkCacheAndLoad: Loaded %d issues from cache", len(cachedIssues))
 
 				indexPath := m.cache.IndexPath()
 				indexer, err := NewIndexer(m.owner, m.repo, indexPath)
@@ -479,8 +478,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Switch to issue list screen once we have data
 			if m.currentScreen == loadingScreen && m.hasData {
 				m.currentScreen = selectIssueScreen
-				// Reload issues from cache when switching
+				// Initialize the issue list from cache
 				m.loadIssuesFromCache()
+				m.refreshIssueList()
 				log.Printf("Switching to issue list: %d issues indexed", m.indexer.DocCount())
 			}
 
@@ -490,8 +490,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			if pMsg.Done {
 				m.isIndexing = false
-				// Refresh counts after indexing completes
+				// Refresh counts and list after indexing completes
 				m.loadIssuesFromCache()
+				m.refreshIssueList()
 				log.Printf("Indexing complete: %d issues", m.indexProgress)
 			}
 		default:
@@ -510,6 +511,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if rMsg.Done {
 				// Refresh counts and issue list after refresh completes
 				m.loadIssuesFromCache()
+				m.refreshIssueList()
 				m.setStatusMessage(fmt.Sprintf("Refresh complete: %d new, %d updated",
 					rMsg.NewIssues, rMsg.UpdatedIssues))
 			}
@@ -914,11 +916,8 @@ func (m *Model) issueListView() string {
 	content.WriteString(statusStyle.Render(m.statusBar()))
 	content.WriteString("\n")
 
-	// Get filtered issues
-	issues := m.filterIssues()
-
-	if len(issues) > 0 {
-		m.issueList = m.createIssueList(issues)
+	// Check if we have items in the list
+	if len(m.issueList.Items()) > 0 {
 		content.WriteString(m.issueList.View())
 	} else if m.isIndexing || m.isRefreshing {
 		// Still loading - show spinner
