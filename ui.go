@@ -145,16 +145,17 @@ type Model struct {
 	duplicates []DuplicateResult
 
 	// Progress tracking
-	spinner         spinner.Model
-	indexProgress   int
-	indexTotal      int
-	refreshProgress int
-	refreshTotal    int
-	refreshNew      int
-	refreshUpdated  int
-	isIndexing      bool
-	isRefreshing    bool
-	hasData         bool // Have we loaded any issues yet
+	spinner          spinner.Model
+	indexProgress    int
+	indexTotal       int
+	refreshProgress  int
+	refreshTotal     int
+	refreshNew       int
+	refreshUpdated   int
+	isIndexing       bool
+	isRefreshing     bool
+	hasData          bool // Have we loaded any issues yet
+	hasPendingUpdate bool // New issues available but deferred
 
 	// Key sequence tracking (for gg)
 	lastKey     string
@@ -322,11 +323,86 @@ func (m *Model) filterIssues() []GitHubIssue {
 
 // refreshIssueList updates the issue list based on current filter
 func (m *Model) refreshIssueList() {
+	m.refreshIssueListWithDefer(true)
+}
+
+// refreshIssueListForced updates the issue list, ignoring defer checks
+func (m *Model) refreshIssueListForced() {
+	m.refreshIssueListWithDefer(false)
+}
+
+// refreshIssueListWithDefer updates the issue list, optionally checking if update should be deferred
+func (m *Model) refreshIssueListWithDefer(checkDefer bool) {
 	issues := m.filterIssues()
-	if len(issues) > 0 {
-		m.issueList = m.createIssueList(issues)
-		m.hasData = true
+	if len(issues) == 0 {
+		return
 	}
+
+	// Check if we should defer the update
+	if checkDefer && m.shouldDeferListUpdate() {
+		m.hasPendingUpdate = true
+		log.Printf("Deferring list update: user is interacting (filter state: %v, index: %d)",
+			m.issueList.FilterState(), m.issueList.Index())
+		return
+	}
+
+	// Remember current selection by issue number
+	var selectedNumber int
+	if item, ok := m.issueList.SelectedItem().(IssueItem); ok {
+		selectedNumber = item.issue.Number
+	}
+	prevIndex := m.issueList.Index()
+
+	// Convert to items
+	items := make([]list.Item, len(issues))
+	for i, issue := range issues {
+		items[i] = IssueItem{issue: issue}
+	}
+
+	// Update items using SetItems (this resets filter state but preserves other settings)
+	m.issueList.SetItems(items)
+
+	// Restore selection by finding the same issue number
+	if selectedNumber > 0 {
+		for i, item := range items {
+			if ii, ok := item.(IssueItem); ok && ii.issue.Number == selectedNumber {
+				m.issueList.Select(i)
+				break
+			}
+		}
+	} else if prevIndex > 0 && prevIndex < len(items) {
+		// If we couldn't find by number, try to keep same position
+		m.issueList.Select(prevIndex)
+	}
+
+	m.hasData = true
+	m.hasPendingUpdate = false
+}
+
+// shouldDeferListUpdate returns true if list update should be deferred
+// to avoid disrupting user interaction
+func (m *Model) shouldDeferListUpdate() bool {
+	// Don't defer if list is empty (first load)
+	if len(m.issueList.Items()) == 0 {
+		return false
+	}
+
+	// Defer if user is actively filtering (typing in filter box)
+	if m.issueList.FilterState() == list.Filtering {
+		return true
+	}
+
+	// Defer if filter is applied (user has filtered results)
+	if m.issueList.FilterState() == list.FilterApplied {
+		return true
+	}
+
+	// Defer if user has scrolled away from top (actively browsing)
+	if m.issueList.Index() > 0 {
+		return true
+	}
+
+	return false
 }
 
 // getIssueURL returns the GitHub URL for an issue
@@ -669,9 +745,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Switch to issue list screen once we have data
 			if m.currentScreen == loadingScreen && m.hasData {
 				m.currentScreen = selectIssueScreen
-				// Initialize the issue list from cache
+				// Initialize the issue list from cache (first load, force update)
 				m.loadIssuesFromCache()
-				m.refreshIssueList()
+				m.refreshIssueListForced()
 				log.Printf("Switching to issue list: %d issues indexed", m.indexer.DocCount())
 			}
 
@@ -767,10 +843,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case recentIssuesMsg:
-		// Refresh issue list from cache with current filter
+		// Refresh issue list from cache with current filter (initial load, force update)
 		if m.currentScreen != showDuplicatesScreen {
 			m.loadIssuesFromCache()
-			m.refreshIssueList()
+			m.refreshIssueListForced()
 		}
 		return m, nil
 
@@ -840,6 +916,11 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.lastKey = ""
 			if m.currentScreen == selectIssueScreen {
 				m.issueList.Select(0)
+				// Apply pending updates when returning to top
+				if m.hasPendingUpdate {
+					m.loadIssuesFromCache()
+					m.refreshIssueListForced()
+				}
 			} else if m.currentScreen == showDuplicatesScreen {
 				m.resultsList.Select(0)
 			}
@@ -862,7 +943,7 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Cycle filter mode: all -> open -> closed -> all
 		if m.currentScreen == selectIssueScreen {
 			m.filterMode = m.filterMode.Next()
-			m.refreshIssueList()
+			m.refreshIssueListForced() // User explicitly changed view, force update
 			m.setStatusMessage(fmt.Sprintf("Filter: %s", m.filterMode.String()))
 		}
 		return m, nil
@@ -986,9 +1067,24 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.currentScreen == showDuplicatesScreen {
 			m.currentScreen = selectIssueScreen
 			m.selectedIssue = nil
+			// Apply any pending updates when returning to issue list
+			if m.hasPendingUpdate {
+				m.loadIssuesFromCache()
+				m.refreshIssueListForced()
+			}
 			return m, nil
 		}
-		// Don't handle esc on other screens - let it pass through
+		// On select issue screen, apply pending updates if filter is not active
+		if m.currentScreen == selectIssueScreen && m.hasPendingUpdate {
+			// Let the list handle esc first (to clear filter), then check if we should update
+			// We'll apply updates after filter is cleared
+			if m.issueList.FilterState() == list.Unfiltered {
+				m.loadIssuesFromCache()
+				m.refreshIssueListForced()
+				return m, nil
+			}
+		}
+		// Let esc pass through to list component (for filter clearing)
 		return nil, nil
 
 	case "enter":
@@ -1542,6 +1638,11 @@ func (m *Model) statusBar() string {
 			parts = append(parts, fmt.Sprintf("%s Loading: %d issues",
 				m.spinner.View(), m.indexProgress))
 		}
+	}
+
+	// Show pending update indicator
+	if m.hasPendingUpdate && !m.isIndexing && !m.isRefreshing {
+		parts = append(parts, toastWarningStyle.Render("New issues available (Esc to refresh)"))
 	}
 
 	// Show refresh progress
