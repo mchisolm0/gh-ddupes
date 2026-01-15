@@ -162,6 +162,10 @@ type Model struct {
 	lastKey     string
 	lastKeyTime time.Time
 
+	// Issue number input mode (# key)
+	isEnteringIssueNumber bool
+	issueNumberInput      string
+
 	// Status message
 	statusMessage     string
 	statusMessageTime time.Time
@@ -544,6 +548,39 @@ func (m *Model) closeSelectedIssue() tea.Cmd {
 		}
 
 		return statusMessageMsg{Message: fmt.Sprintf("Closed issue #%d", dupNumber)}
+	}
+}
+
+// filterIssuesByNumber filters the issue list to show only issues whose number contains the input prefix
+func (m *Model) filterIssuesByNumber(input string) {
+	if input == "" {
+		m.refreshIssueListForced()
+		return
+	}
+
+	// Get issues that match the current filter mode
+	filteredIssues := m.filterIssues()
+
+	// Further filter by issue number prefix
+	var matchingIssues []GitHubIssue
+	for _, issue := range filteredIssues {
+		issueNumStr := fmt.Sprintf("%d", issue.Number)
+		if strings.HasPrefix(issueNumStr, input) {
+			matchingIssues = append(matchingIssues, issue)
+		}
+	}
+
+	// Update the list with matching issues
+	if len(matchingIssues) > 0 {
+		items := make([]list.Item, len(matchingIssues))
+		for i, issue := range matchingIssues {
+			items[i] = IssueItem{issue: issue}
+		}
+		m.issueList.SetItems(items)
+		m.issueList.Select(0) // Select the first match
+	} else {
+		// No matches - show empty list
+		m.issueList.SetItems([]list.Item{})
 	}
 }
 
@@ -1012,6 +1049,55 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// Handle issue number input mode (# key was pressed)
+	if m.isEnteringIssueNumber {
+		switch key {
+		case "esc":
+			// Cancel input and restore full list
+			m.isEnteringIssueNumber = false
+			m.issueNumberInput = ""
+			m.refreshIssueListForced() // Restore full list
+			return m, nil
+		case "enter":
+			// Open the currently selected issue (find duplicates)
+			m.isEnteringIssueNumber = false
+			m.issueNumberInput = ""
+
+			if item, ok := m.issueList.SelectedItem().(IssueItem); ok {
+				m.selectedIssue = &item.issue
+				m.refreshIssueListForced() // Restore full list before switching screens
+				m.currentScreen = loadingScreen
+				return m, tea.Batch(
+					m.spinner.Tick,
+					m.findDuplicates(item.issue),
+				)
+			}
+
+			// No issue selected (empty list) - restore and show message
+			m.refreshIssueListForced()
+			m.setWarningMessage("No matching issue found")
+			return m, nil
+
+		case "backspace":
+			if len(m.issueNumberInput) > 0 {
+				m.issueNumberInput = m.issueNumberInput[:len(m.issueNumberInput)-1]
+				m.filterIssuesByNumber(m.issueNumberInput)
+			} else {
+				m.refreshIssueListForced() // Restore full list if input is empty
+			}
+			return m, nil
+		case "ctrl+c":
+			return m, tea.Quit
+		default:
+			// Only accept digits
+			if len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
+				m.issueNumberInput += key
+				m.filterIssuesByNumber(m.issueNumberInput)
+			}
+			return m, nil
+		}
+	}
+
 	// Help screen toggle
 	if key == "?" {
 		if m.currentScreen == helpScreen {
@@ -1060,6 +1146,15 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "ctrl+c", "q":
 		return m, tea.Quit
+
+	case "#":
+		// Start issue number input mode
+		if m.currentScreen == selectIssueScreen {
+			m.isEnteringIssueNumber = true
+			m.issueNumberInput = ""
+			return m, nil
+		}
+		return m, nil
 
 	case "tab":
 		// Cycle filter mode: all -> open -> closed -> all
@@ -1404,6 +1499,15 @@ func (m *Model) issueListView() string {
 	content.WriteString(statusStyle.Render(m.statusBar()))
 	content.WriteString("\n")
 
+	// Show issue number input prompt if active
+	if m.isEnteringIssueNumber {
+		inputStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#00AAFF")).
+			Bold(true)
+		content.WriteString(inputStyle.Render(fmt.Sprintf("Go to issue: #%s_", m.issueNumberInput)))
+		content.WriteString("\n")
+	}
+
 	// Check if we have items in the list
 	if len(m.issueList.Items()) > 0 {
 		content.WriteString(m.issueList.View())
@@ -1685,6 +1789,7 @@ func (m *Model) helpView() string {
 		{"ctrl+g", "Toggle top/bottom"},
 		{"ctrl+d", "Page down"},
 		{"ctrl+u", "Page up"},
+		{"#", "Jump to issue by number"},
 		{"", ""},
 		{"Filtering", ""},
 		{"Tab", "Cycle filter (all/open/closed)"},
