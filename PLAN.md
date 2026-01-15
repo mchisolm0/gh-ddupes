@@ -1,15 +1,15 @@
 # gh-ddupes Implementation Plan
 
-## Status: ✅ PHASES 1-3 COMPLETED
+## Status: ✅ PHASES 1-4 COMPLETED
 
 The following phases have been implemented:
 - **Phase 1**: Refactor & Prepare ✅
 - **Phase 2**: GraphQL API Migration ✅
 - **Phase 3**: Intelligent Caching ✅
+- **Phase 4**: Progressive Indexing ✅
 
 Remaining:
-- Phase 4: Progressive Indexing (Partially Complete)
-- Phase 5: Refresh & Keybindings
+- Phase 5: Refresh & Keybindings (Mostly Complete)
 - Phase 6: Polish
 
 
@@ -566,10 +566,10 @@ gh-ddupes/
 
 ### Remaining Work
 
-- [ ] Real-time list updates as new issues arrive
-- [ ] Better error handling for rate limits
-- [ ] CLI flags (`--no-cache`, `--refresh`)
-- [ ] Toast notifications for refresh completion
+- [x] Real-time list updates as new issues arrive
+- [x] Better error handling for rate limits (with user notifications)
+- [x] CLI flags (`--no-cache`, `--refresh`, `--full-refresh`, `--version`)
+- [x] Toast notifications for refresh completion (with color styling)
 - [ ] Testing with large repo (3,000+ issues)
 
 ## Part 12: Large Repo Considerations (3,000+ issues)

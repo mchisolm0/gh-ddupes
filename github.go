@@ -17,6 +17,17 @@ const (
 	backoffMultiplier = 2.0
 )
 
+// RateLimitCallback is called when a rate limit is hit
+type RateLimitCallback func(waitTime time.Duration, attempt, maxRetries int)
+
+// Global rate limit callback (set by UI to receive notifications)
+var rateLimitCallback RateLimitCallback
+
+// SetRateLimitCallback sets the callback function for rate limit notifications
+func SetRateLimitCallback(callback RateLimitCallback) {
+	rateLimitCallback = callback
+}
+
 // isRateLimitError checks if an error is a rate limit error
 func isRateLimitError(err error) bool {
 	if err == nil {
@@ -54,6 +65,12 @@ func withRetry[T any](operation func() (T, error)) (T, error) {
 		}
 
 		log.Printf("Rate limit hit, waiting %v before retry (attempt %d/%d)", backoff, attempt+1, maxRetries)
+
+		// Notify UI about rate limit if callback is set
+		if rateLimitCallback != nil {
+			rateLimitCallback(backoff, attempt+1, maxRetries)
+		}
+
 		time.Sleep(backoff)
 
 		// Exponential backoff with cap

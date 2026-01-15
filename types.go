@@ -96,6 +96,13 @@ type (
 		Message  string
 		Duration time.Duration
 	}
+
+	// Rate limit notification
+	rateLimitMsg struct {
+		WaitTime time.Duration
+		Attempt  int
+		MaxRetry int
+	}
 )
 
 // Screen types

@@ -90,6 +90,19 @@ var (
 	actionHintStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#666666")).
 			Italic(true)
+
+	// Toast notification styles
+	toastSuccessStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#238636")).
+				Bold(true)
+
+	toastWarningStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#d29922")).
+				Bold(true)
+
+	toastErrorStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#f85149")).
+			Bold(true)
 )
 
 // progressTickMsg is sent periodically to check for background progress
@@ -150,6 +163,7 @@ type Model struct {
 	// Status message
 	statusMessage     string
 	statusMessageTime time.Time
+	statusMessageType string // "success", "warning", "error", or "" for info
 
 	// Error
 	err error
@@ -158,12 +172,28 @@ type Model struct {
 	help help.Model
 
 	// Progress channels for background indexing
-	progressChan chan indexProgressMsg
-	refreshChan  chan refreshProgressMsg
+	progressChan  chan indexProgressMsg
+	refreshChan   chan refreshProgressMsg
+	rateLimitChan chan rateLimitMsg
+
+	// CLI options
+	options ModelOptions
 }
 
-// NewModel creates a new TUI model
+// ModelOptions contains CLI options for model initialization
+type ModelOptions struct {
+	NoCache     bool // Ignore existing cache
+	Refresh     bool // Refresh open issues on startup
+	FullRefresh bool // Full refresh on startup
+}
+
+// NewModel creates a new TUI model with default options
 func NewModel() (*Model, error) {
+	return NewModelWithOptions(ModelOptions{})
+}
+
+// NewModelWithOptions creates a new TUI model with the given options
+func NewModelWithOptions(options ModelOptions) (*Model, error) {
 	// Enable debug logging - do this first
 	logFile, err := os.OpenFile("/tmp/gh-dupes.log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err == nil {
@@ -181,6 +211,14 @@ func NewModel() (*Model, error) {
 	cache, err := NewCacheManager(repo.Owner, repo.Name)
 	if err != nil {
 		return nil, fmt.Errorf("creating cache manager: %w", err)
+	}
+
+	// Handle --no-cache flag
+	if options.NoCache {
+		log.Println("NewModel: --no-cache flag set, clearing cache...")
+		if err := cache.Clear(); err != nil {
+			log.Printf("NewModel: Warning: could not clear cache: %v", err)
+		}
 	}
 
 	client, err := NewGitHubClient()
@@ -202,7 +240,18 @@ func NewModel() (*Model, error) {
 		help:           help.New(),
 		progressChan:   make(chan indexProgressMsg, 10),
 		refreshChan:    make(chan refreshProgressMsg, 10),
+		rateLimitChan:  make(chan rateLimitMsg, 5),
+		options:        options,
 	}
+
+	// Set up rate limit callback to notify UI
+	SetRateLimitCallback(func(waitTime time.Duration, attempt, maxRetries int) {
+		select {
+		case m.rateLimitChan <- rateLimitMsg{WaitTime: waitTime, Attempt: attempt, MaxRetry: maxRetries}:
+		default:
+			// Channel full, skip
+		}
+	})
 
 	return m, nil
 }
@@ -457,6 +506,16 @@ func (m *Model) checkCacheAndLoad() tea.Cmd {
 					m.currentScreen = selectIssueScreen
 					log.Println("checkCacheAndLoad: Showing UI with cached data")
 
+					// Handle CLI refresh flags
+					if m.options.FullRefresh {
+						log.Println("checkCacheAndLoad: --full-refresh flag set")
+						return refreshRequestMsg{FullRefresh: true}
+					}
+					if m.options.Refresh {
+						log.Println("checkCacheAndLoad: --refresh flag set")
+						return refreshRequestMsg{FullRefresh: false}
+					}
+
 					// Start background refresh if cache is stale
 					if m.cache.IsStale(24 * time.Hour) {
 						return refreshRequestMsg{FullRefresh: false}
@@ -601,6 +660,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		select {
 		case pMsg := <-m.progressChan:
 			log.Printf("Progress: %d/%d, done=%v", pMsg.Indexed, pMsg.Total, pMsg.Done)
+			prevProgress := m.indexProgress
 			m.indexProgress = pMsg.Indexed
 			m.indexTotal = pMsg.Total
 			m.isIndexing = !pMsg.Done
@@ -615,6 +675,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				log.Printf("Switching to issue list: %d issues indexed", m.indexer.DocCount())
 			}
 
+			// Real-time list updates: refresh every 100 new issues during indexing
+			if m.isIndexing && m.currentScreen == selectIssueScreen {
+				// Update list every 100 issues or on first batch
+				if prevProgress == 0 || (m.indexProgress-prevProgress >= 100) || (m.indexProgress%500 == 0) {
+					m.loadIssuesFromCache()
+					m.refreshIssueList()
+					log.Printf("Real-time update: %d issues now in list", len(m.allIssues))
+				}
+			}
+
 			if pMsg.Err != nil {
 				m.err = pMsg.Err
 			}
@@ -624,6 +694,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Refresh counts and list after indexing completes
 				m.loadIssuesFromCache()
 				m.refreshIssueList()
+				m.setSuccessMessage(fmt.Sprintf("Indexing complete: %d issues", m.indexProgress))
 				log.Printf("Indexing complete: %d issues", m.indexProgress)
 			}
 		default:
@@ -633,24 +704,46 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Check refresh channel
 		select {
 		case rMsg := <-m.refreshChan:
+			prevProgress := m.refreshProgress
 			m.refreshProgress = rMsg.Progress
 			m.refreshTotal = rMsg.Total
 			m.refreshNew = rMsg.NewIssues
 			m.refreshUpdated = rMsg.UpdatedIssues
 			m.isRefreshing = !rMsg.Done
 
+			// Real-time list updates during refresh: update every 50 new/updated issues
+			if m.isRefreshing && m.currentScreen == selectIssueScreen {
+				if prevProgress == 0 || (m.refreshProgress-prevProgress >= 50) {
+					m.loadIssuesFromCache()
+					m.refreshIssueList()
+					log.Printf("Real-time refresh update: %d new, %d updated", rMsg.NewIssues, rMsg.UpdatedIssues)
+				}
+			}
+
 			if rMsg.Done {
 				// Refresh counts and issue list after refresh completes
 				m.loadIssuesFromCache()
 				m.refreshIssueList()
-				m.setStatusMessage(fmt.Sprintf("Refresh complete: %d new, %d updated",
+				m.setSuccessMessage(fmt.Sprintf("Refresh complete: %d new, %d updated",
 					rMsg.NewIssues, rMsg.UpdatedIssues))
 			}
 			if rMsg.Err != nil {
-				m.setStatusMessage(fmt.Sprintf("Refresh error: %v", rMsg.Err))
+				m.setErrorMessage(fmt.Sprintf("Refresh error: %v", rMsg.Err))
 			}
 		default:
 			// No refresh message ready
+		}
+
+		// Check rate limit channel
+		select {
+		case rlMsg := <-m.rateLimitChan:
+			waitSecs := int(rlMsg.WaitTime.Seconds())
+			m.setWarningMessage(fmt.Sprintf("Rate limited! Waiting %ds... (attempt %d/%d)",
+				waitSecs, rlMsg.Attempt, rlMsg.MaxRetry))
+			log.Printf("Rate limit notification: waiting %v, attempt %d/%d",
+				rlMsg.WaitTime, rlMsg.Attempt, rlMsg.MaxRetry)
+		default:
+			// No rate limit message
 		}
 
 		return m, tea.Batch(cmds...)
@@ -692,7 +785,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case refreshErrorMsg:
 		m.isRefreshing = false
-		m.setStatusMessage(fmt.Sprintf("Refresh error: %v", msg.Err))
+		m.setErrorMessage(fmt.Sprintf("Refresh error: %v", msg.Err))
 		return m, nil
 
 	case statusMessageMsg:
@@ -1002,6 +1095,28 @@ func (m *Model) findDuplicates(issue GitHubIssue) tea.Cmd {
 func (m *Model) setStatusMessage(msg string) {
 	m.statusMessage = msg
 	m.statusMessageTime = time.Now()
+	m.statusMessageType = ""
+}
+
+// setSuccessMessage sets a success status message (green)
+func (m *Model) setSuccessMessage(msg string) {
+	m.statusMessage = msg
+	m.statusMessageTime = time.Now()
+	m.statusMessageType = "success"
+}
+
+// setWarningMessage sets a warning status message (yellow)
+func (m *Model) setWarningMessage(msg string) {
+	m.statusMessage = msg
+	m.statusMessageTime = time.Now()
+	m.statusMessageType = "warning"
+}
+
+// setErrorMessage sets an error status message (red)
+func (m *Model) setErrorMessage(msg string) {
+	m.statusMessage = msg
+	m.statusMessageTime = time.Now()
+	m.statusMessageType = "error"
 }
 
 // View renders the UI
@@ -1448,9 +1563,18 @@ func (m *Model) statusBar() string {
 		}
 	}
 
-	// Show status message if recent
+	// Show status message if recent (with styling based on type)
 	if m.statusMessage != "" && time.Since(m.statusMessageTime) < 5*time.Second {
-		parts = append(parts, m.statusMessage)
+		styledMsg := m.statusMessage
+		switch m.statusMessageType {
+		case "success":
+			styledMsg = toastSuccessStyle.Render("✓ " + m.statusMessage)
+		case "warning":
+			styledMsg = toastWarningStyle.Render("⚠ " + m.statusMessage)
+		case "error":
+			styledMsg = toastErrorStyle.Render("✗ " + m.statusMessage)
+		}
+		parts = append(parts, styledMsg)
 	}
 
 	// Add help hint
