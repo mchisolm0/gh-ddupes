@@ -443,11 +443,17 @@ func (bi *BackgroundIndexer) Progress() ProgressSnapshot {
 
 // StartFullIndex starts a full background indexing of all issues
 func (bi *BackgroundIndexer) StartFullIndex() (<-chan indexProgressMsg, error) {
-	log.Println("BackgroundIndexer.StartFullIndex: Starting...")
+	return bi.ResumeFullIndex("", 0)
+}
+
+// ResumeFullIndex resumes indexing from a saved cursor position
+// If cursor is empty, starts from the beginning
+func (bi *BackgroundIndexer) ResumeFullIndex(cursor string, startCount int) (<-chan indexProgressMsg, error) {
+	log.Printf("BackgroundIndexer.ResumeFullIndex: Starting with cursor=%q, startCount=%d", cursor, startCount)
 	bi.mu.Lock()
 	if bi.isRunning {
 		bi.mu.Unlock()
-		log.Println("BackgroundIndexer.StartFullIndex: Already running")
+		log.Println("BackgroundIndexer.ResumeFullIndex: Already running")
 		return nil, fmt.Errorf("indexing already in progress")
 	}
 	bi.isRunning = true
@@ -455,9 +461,9 @@ func (bi *BackgroundIndexer) StartFullIndex() (<-chan indexProgressMsg, error) {
 
 	progressChan := make(chan indexProgressMsg, 10)
 
-	// Reset progress
+	// Initialize progress (resume from startCount if resuming)
 	bi.progress.mu.Lock()
-	bi.progress.Indexed = 0
+	bi.progress.Indexed = startCount
 	bi.progress.Total = 0
 	bi.progress.NewIssues = 0
 	bi.progress.UpdatedIssues = 0
@@ -465,32 +471,32 @@ func (bi *BackgroundIndexer) StartFullIndex() (<-chan indexProgressMsg, error) {
 	bi.progress.mu.Unlock()
 
 	bi.wg.Add(1)
-	go bi.runFullIndex(progressChan)
+	go bi.runFullIndexFromCursor(progressChan, cursor, startCount)
 
-	log.Println("BackgroundIndexer.StartFullIndex: Goroutine started, returning channel")
+	log.Println("BackgroundIndexer.ResumeFullIndex: Goroutine started, returning channel")
 	return progressChan, nil
 }
 
-// runFullIndex runs the full indexing goroutine
-func (bi *BackgroundIndexer) runFullIndex(progressChan chan<- indexProgressMsg) {
-	log.Println("runFullIndex: Starting goroutine...")
+// runFullIndexFromCursor runs the full indexing goroutine, optionally resuming from a cursor
+func (bi *BackgroundIndexer) runFullIndexFromCursor(progressChan chan<- indexProgressMsg, startCursor string, startCount int) {
+	log.Printf("runFullIndexFromCursor: Starting goroutine with cursor=%q, startCount=%d", startCursor, startCount)
 	defer bi.wg.Done()
 	defer close(progressChan)
 	defer func() {
 		bi.mu.Lock()
 		bi.isRunning = false
 		bi.mu.Unlock()
-		log.Println("runFullIndex: Goroutine finished")
+		log.Println("runFullIndexFromCursor: Goroutine finished")
 	}()
 
 	// Get total issue count first
-	log.Println("runFullIndex: Getting issue count...")
+	log.Println("runFullIndexFromCursor: Getting issue count...")
 	total, err := bi.client.GetIssueCount(bi.indexer.owner, bi.indexer.repo)
 	if err != nil {
-		log.Printf("runFullIndex: Error getting issue count: %v", err)
+		log.Printf("runFullIndexFromCursor: Error getting issue count: %v", err)
 		total = -1
 	} else {
-		log.Printf("runFullIndex: Total issues: %d", total)
+		log.Printf("runFullIndexFromCursor: Total issues: %d", total)
 	}
 
 	// Update progress with total
@@ -498,9 +504,30 @@ func (bi *BackgroundIndexer) runFullIndex(progressChan chan<- indexProgressMsg) 
 	bi.progress.Total = total
 	bi.progress.mu.Unlock()
 
-	cursor := ""
+	// Save total to metadata immediately (so we can detect incomplete indexing on restart)
+	if total > 0 {
+		metadata, _ := bi.cache.GetMetadata()
+		if metadata == nil {
+			metadata = &CacheMetadata{}
+		}
+		metadata.TotalIssues = total
+		metadata.IsComplete = false // Mark as incomplete until finished
+		bi.cache.SaveMetadata(metadata)
+	}
+
+	// If resuming, send initial progress update so UI shows current state
+	if startCount > 0 {
+		progressChan <- indexProgressMsg{
+			Indexed: startCount,
+			Total:   total,
+			Done:    false,
+		}
+		log.Printf("runFullIndexFromCursor: Resuming from %d/%d issues", startCount, total)
+	}
+
+	cursor := startCursor
 	first := bi.batchSize
-	pageCount := 0
+	pageCount := startCount
 
 	for {
 		select {
@@ -511,14 +538,14 @@ func (bi *BackgroundIndexer) runFullIndex(progressChan chan<- indexProgressMsg) 
 		}
 
 		// Fetch a page of issues
-		log.Printf("runFullIndex: Fetching page with cursor=%q, first=%d", cursor, first)
+		log.Printf("runFullIndexFromCursor: Fetching page with cursor=%q, first=%d", cursor, first)
 		response, err := bi.client.FetchIssues(bi.indexer.owner, bi.indexer.repo, cursor, first)
 		if err != nil {
-			log.Printf("runFullIndex: Error fetching issues: %v", err)
+			log.Printf("runFullIndexFromCursor: Error fetching issues: %v", err)
 			progressChan <- indexProgressMsg{Err: err}
 			return
 		}
-		log.Printf("runFullIndex: Got %d issues", len(response.Repository.Issues.Nodes))
+		log.Printf("runFullIndexFromCursor: Got %d issues", len(response.Repository.Issues.Nodes))
 
 		// Convert to internal format
 		issues := make([]GitHubIssue, 0, len(response.Repository.Issues.Nodes))
@@ -556,24 +583,34 @@ func (bi *BackgroundIndexer) runFullIndex(progressChan chan<- indexProgressMsg) 
 		bi.progress.LastUpdate = time.Now()
 		bi.progress.mu.Unlock()
 
+		// Get next cursor before sending progress
+		nextCursor := response.Repository.Issues.PageInfo.EndCursor
+		hasMore := response.Repository.Issues.PageInfo.HasNextPage
+
+		// Save progress to metadata (for resume capability)
+		metadata, _ := bi.cache.GetMetadata()
+		if metadata == nil {
+			metadata = &CacheMetadata{}
+		}
+		metadata.IndexedIssues = bi.progress.Indexed
+		metadata.LastCursor = nextCursor // Save cursor for potential resume
+		bi.cache.SaveMetadata(metadata)
+
 		// Send progress update
 		progressChan <- indexProgressMsg{
 			Indexed: bi.progress.Indexed,
 			Total:   bi.progress.Total,
-			Done:    !response.Repository.Issues.PageInfo.HasNextPage,
+			Done:    !hasMore,
 		}
 
 		// Check if done
-		if !response.Repository.Issues.PageInfo.HasNextPage {
-			// Update cache metadata
-			metadata, _ := bi.cache.GetMetadata()
-			if metadata == nil {
-				metadata = &CacheMetadata{}
-			}
+		if !hasMore {
+			// Update cache metadata - mark as complete
 			metadata.LastFullRefresh = time.Now()
 			metadata.LastOpenRefresh = time.Now()
 			metadata.TotalIssues = bi.progress.Indexed
-			metadata.IndexedIssues = bi.progress.Indexed
+			metadata.IsComplete = true // Mark indexing as complete
+			metadata.LastCursor = ""   // Clear cursor since we're done
 			bi.cache.SaveMetadata(metadata)
 
 			bi.progress.mu.Lock()
@@ -585,7 +622,7 @@ func (bi *BackgroundIndexer) runFullIndex(progressChan chan<- indexProgressMsg) 
 		}
 
 		// Move to next page
-		cursor = response.Repository.Issues.PageInfo.EndCursor
+		cursor = nextCursor
 	}
 }
 

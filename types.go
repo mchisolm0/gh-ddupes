@@ -44,7 +44,8 @@ type (
 	indexErrorMsg struct {
 		Err error
 	}
-	startFullIndexMsg struct{}
+	startFullIndexMsg  struct{}
+	resumeFullIndexMsg struct{} // Resume incomplete indexing (keeps existing cache data)
 
 	// Cache messages
 	cacheLoadedMsg struct {

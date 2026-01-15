@@ -37,6 +37,8 @@ type CacheMetadata struct {
 	ClosedCount     int       `json:"closed_count"`
 	TotalIssues     int       `json:"total_issues"`
 	IndexedIssues   int       `json:"indexed_issues"`
+	IsComplete      bool      `json:"is_complete"` // True if full indexing completed successfully
+	LastCursor      string    `json:"last_cursor"` // GraphQL cursor for resuming incomplete indexing
 	Version         int       `json:"version"`
 }
 
@@ -490,6 +492,24 @@ func (cm *CacheManager) GetIssueCount() int {
 	}
 
 	return metadata.TotalIssues
+}
+
+// IsComplete returns true if the cache has been fully indexed
+func (cm *CacheManager) IsComplete() bool {
+	metadata, err := cm.GetMetadata()
+	if err != nil || metadata == nil {
+		return false
+	}
+	return metadata.IsComplete
+}
+
+// GetResumeCursor returns the cursor and indexed count for resuming incomplete indexing
+func (cm *CacheManager) GetResumeCursor() (cursor string, indexedCount int, total int) {
+	metadata, err := cm.GetMetadata()
+	if err != nil || metadata == nil {
+		return "", 0, 0
+	}
+	return metadata.LastCursor, metadata.IndexedIssues, metadata.TotalIssues
 }
 
 // SaveIssues saves issues to the cache (backwards compatibility wrapper)

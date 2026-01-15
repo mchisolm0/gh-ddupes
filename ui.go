@@ -258,8 +258,12 @@ func NewModelWithOptions(options ModelOptions) (*Model, error) {
 	return m, nil
 }
 
-// Close cleans up resources (BoltDB, Bleve index, etc.)
+// Close cleans up resources (BoltDB, Bleve index, background goroutines, etc.)
 func (m *Model) Close() {
+	// Cancel background indexing first (waits for goroutines to finish)
+	if m.bgIndexer != nil {
+		m.bgIndexer.Cancel()
+	}
 	if m.indexer != nil {
 		m.indexer.Close()
 	}
@@ -599,6 +603,12 @@ func (m *Model) checkCacheAndLoad() tea.Cmd {
 						return refreshRequestMsg{FullRefresh: false}
 					}
 
+					// Check if previous indexing was incomplete (user quit mid-indexing)
+					if !m.cache.IsComplete() {
+						log.Println("checkCacheAndLoad: Cache is incomplete, resuming full index...")
+						return resumeFullIndexMsg{}
+					}
+
 					// Start background refresh if cache is stale
 					if m.cache.IsStale(24 * time.Hour) {
 						return refreshRequestMsg{FullRefresh: false}
@@ -671,6 +681,65 @@ func (m *Model) startFullIndex() tea.Cmd {
 		// Stay on loading screen until first data arrives
 		m.currentScreen = loadingScreen
 		log.Println("startFullIndex: Returning from startFullIndex, screen set to loading")
+		return nil
+	}
+}
+
+// resumeFullIndex resumes an incomplete full index (uses existing indexer from cache load)
+func (m *Model) resumeFullIndex() tea.Cmd {
+	return func() tea.Msg {
+		log.Println("resumeFullIndex: Resuming incomplete index...")
+
+		if m.bgIndexer == nil {
+			log.Println("resumeFullIndex: bgIndexer is nil, cannot resume")
+			return indexErrorMsg{Err: fmt.Errorf("background indexer not initialized")}
+		}
+
+		// Get the saved cursor and progress from cache
+		cursor, indexedCount, _ := m.cache.GetResumeCursor()
+		log.Printf("resumeFullIndex: Resume cursor=%q, indexedCount=%d", cursor, indexedCount)
+
+		// Start background indexing from where we left off
+		var bgProgressChan <-chan indexProgressMsg
+		var err error
+
+		if cursor != "" && indexedCount > 0 {
+			log.Printf("resumeFullIndex: Resuming from cursor, %d issues already indexed", indexedCount)
+			bgProgressChan, err = m.bgIndexer.ResumeFullIndex(cursor, indexedCount)
+		} else {
+			log.Println("resumeFullIndex: No valid cursor, starting fresh full index")
+			bgProgressChan, err = m.bgIndexer.StartFullIndex()
+		}
+
+		if err != nil {
+			log.Printf("resumeFullIndex: Error starting background indexer: %v", err)
+			return indexErrorMsg{Err: err}
+		}
+		log.Println("resumeFullIndex: Background indexer started")
+
+		m.isIndexing = true
+
+		// Forward progress updates to our channel
+		go func() {
+			log.Println("resumeFullIndex: Progress goroutine started")
+			for p := range bgProgressChan {
+				log.Printf("resumeFullIndex: Progress update: %d/%d done=%v err=%v", p.Indexed, p.Total, p.Done, p.Err)
+				msg := indexProgressMsg{
+					Indexed: p.Indexed,
+					Total:   p.Total,
+					Done:    p.Done,
+					Err:     p.Err,
+				}
+				select {
+				case m.progressChan <- msg:
+				default:
+					// Channel full, skip
+				}
+			}
+		}()
+
+		// Stay on issue list screen (we already have cached data)
+		log.Println("resumeFullIndex: Returning, staying on issue list screen")
 		return nil
 	}
 }
@@ -844,6 +913,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case startFullIndexMsg:
 		log.Println("Update: Received startFullIndexMsg, starting full index...")
 		return m, m.startFullIndex()
+
+	case resumeFullIndexMsg:
+		// Resume incomplete indexing - show cached data while continuing to index
+		log.Println("Update: Received resumeFullIndexMsg, loading cache and resuming index...")
+		m.loadIssuesFromCache()
+		m.refreshIssueListForced()
+		return m, m.resumeFullIndex()
 
 	case indexErrorMsg:
 		m.err = msg.Err
@@ -1683,10 +1759,10 @@ func (m *Model) statusBar() string {
 		}
 	}
 
-	// Show last refresh time
-	if m.cache != nil && m.cache.Exists() && !m.isRefreshing && !m.isIndexing {
+	// Show last refresh time (only if cache is complete and has valid timestamp)
+	if m.cache != nil && m.cache.Exists() && m.cache.IsComplete() && !m.isRefreshing && !m.isIndexing {
 		age := m.cache.LastRefreshAge()
-		if age > 0 {
+		if age > 0 && age < 365*24*time.Hour { // Sanity check: less than a year
 			parts = append(parts, fmt.Sprintf("Cache: %s ago", humanizeDuration(age)))
 		}
 	}
