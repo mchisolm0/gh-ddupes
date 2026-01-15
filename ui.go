@@ -946,6 +946,15 @@ func (m *Model) buildSourceIssueContent(width int) string {
 		content.WriteString(metaStyle.Render("(No description)"))
 	}
 
+	// Comments section
+	if issue.Comments != "" {
+		content.WriteString("\n\n")
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments (%d):", issue.CommentCount)))
+		content.WriteString("\n")
+		commentsWrapped := wrapText(issue.Comments, width)
+		content.WriteString(bodyPreviewStyle.Render(commentsWrapped))
+	}
+
 	return content.String()
 }
 
@@ -1999,6 +2008,15 @@ func (m *Model) buildExpandedDuplicateContent(width int) string {
 		content.WriteString(bodyPreviewStyle.Render(bodyWrapped))
 	} else {
 		content.WriteString(metaStyle.Render("(No description)"))
+	}
+
+	// Comments section
+	if issue.Comments != "" {
+		content.WriteString("\n\n")
+		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments (%d):", issue.CommentCount)))
+		content.WriteString("\n")
+		commentsWrapped := wrapText(issue.Comments, width-4)
+		content.WriteString(bodyPreviewStyle.Render(commentsWrapped))
 	}
 
 	return content.String()
