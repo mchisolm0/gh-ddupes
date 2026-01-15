@@ -897,6 +897,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
+	// Check if list is in filtering mode (user is typing in filter box)
+	// In this case, only handle special keys; let all other keys go to the filter input
+	isFiltering := (m.currentScreen == selectIssueScreen && m.issueListInitialized &&
+		m.issueList.FilterState() == list.Filtering)
+
+	if isFiltering {
+		// Only handle keys that should work during filtering
+		switch key {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "esc", "enter":
+			// Let the list handle these to exit/confirm filter
+			return nil, nil
+		default:
+			// All other keys go to filter input
+			return nil, nil
+		}
+	}
+
 	// Help screen toggle
 	if key == "?" {
 		if m.currentScreen == helpScreen {
