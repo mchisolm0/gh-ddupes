@@ -17,6 +17,7 @@ import (
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/cli/go-gh/v2/pkg/repository"
+	"github.com/mchisolm0/gh-ddupes/internal/tui/theme"
 	"github.com/pkg/browser"
 )
 
@@ -26,85 +27,88 @@ const (
 	defaultHeight = 30
 )
 
-// Styles for the TUI
+// Theme instance for adaptive light/dark mode colors
+var th = theme.DefaultTheme()
+
+// Styles for the TUI - using adaptive colors from theme
 var (
 	headerStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("#00AAFF")).
+			Foreground(th.FocusBorder).
 			Margin(1, 2, 0, 2)
 
 	statusStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#888888")).
+			Foreground(th.SecondaryText).
 			Margin(0, 2, 1, 2)
 
 	errorStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF5555")).
+			Foreground(th.ErrorText).
 			Margin(1, 2)
 
 	helpStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#666666")).
+			Foreground(th.FaintText).
 			Margin(1, 2)
 
 	// Panel styles for split view
 	panelBorderStyle = lipgloss.NewStyle().
 				Border(lipgloss.RoundedBorder()).
-				BorderForeground(lipgloss.Color("#444444")).
+				BorderForeground(th.PrimaryBorder).
 				Padding(0, 1)
 
 	panelTitleStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("#00AAFF")).
+			Foreground(th.FocusBorder).
 			MarginBottom(1)
 
 	labelStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FFFFFF")).
-			Background(lipgloss.Color("#555555")).
+			Foreground(th.LabelText).
+			Background(th.LabelBackground).
 			Padding(0, 1).
 			MarginRight(1)
 
 	openLabelStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FFFFFF")).
-			Background(lipgloss.Color("#238636")).
+			Foreground(th.InverseText).
+			Background(th.OpenState).
 			Padding(0, 1).
 			MarginRight(1)
 
 	closedLabelStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#FFFFFF")).
-				Background(lipgloss.Color("#8957e5")).
+				Foreground(th.InverseText).
+				Background(th.ClosedState).
 				Padding(0, 1).
 				MarginRight(1)
 
 	metaStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#888888"))
+			Foreground(th.SecondaryText)
 
 	bodyPreviewStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#AAAAAA"))
+				Foreground(th.FaintText)
 
 	similarityHighStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#238636")).
+				Foreground(th.SimilarityHigh).
 				Bold(true)
 
 	similarityMedStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#d29922"))
+				Foreground(th.SimilarityMedium)
 
 	similarityLowStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#888888"))
+				Foreground(th.SimilarityLow)
 
 	actionHintStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#666666")).
+			Foreground(th.FaintText).
 			Italic(true)
 
 	// Toast notification styles
 	toastSuccessStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#238636")).
+				Foreground(th.SuccessText).
 				Bold(true)
 
 	toastWarningStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#d29922")).
+				Foreground(th.WarningText).
 				Bold(true)
 
 	toastErrorStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#f85149")).
+			Foreground(th.ErrorText).
 			Bold(true)
 )
 
@@ -1950,7 +1954,7 @@ func (m *Model) issueListView() string {
 	// Show issue number input prompt if active
 	if m.isEnteringIssueNumber {
 		inputStyle := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#00AAFF")).
+			Foreground(th.FocusBorder).
 			Bold(true)
 		content.WriteString(inputStyle.Render(fmt.Sprintf("Go to issue: #%s_", m.issueNumberInput)))
 		content.WriteString("\n")
@@ -2558,7 +2562,7 @@ func (m *Model) statusBar() string {
 			}
 		} else {
 			// Show provider name when ready
-			semanticStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#88FF88"))
+			semanticStyle := lipgloss.NewStyle().Foreground(th.SuccessText)
 			parts = append(parts, semanticStyle.Render(fmt.Sprintf("⚡%s", m.semanticProvider)))
 		}
 	}
