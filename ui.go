@@ -635,34 +635,35 @@ func (m *Model) checkCacheAndLoad() tea.Cmd {
 					log.Printf("checkCacheAndLoad: Error opening index: %v", err)
 				} else {
 					log.Println("checkCacheAndLoad: Index opened successfully")
-					m.indexer = indexer
-					m.bgIndexer = NewBackgroundIndexer(indexer, m.client, m.cache)
-					m.hasData = true
-					m.currentScreen = selectIssueScreen
-					log.Println("checkCacheAndLoad: Showing UI with cached data")
+					bgIndexer := NewBackgroundIndexer(indexer, m.client, m.cache)
+
+					// Determine what follow-up action to take
+					var nextMsg tea.Msg
 
 					// Handle CLI refresh flags
 					if m.options.FullRefresh {
 						log.Println("checkCacheAndLoad: --full-refresh flag set")
-						return refreshRequestMsg{FullRefresh: true}
-					}
-					if m.options.Refresh {
+						nextMsg = refreshRequestMsg{FullRefresh: true}
+					} else if m.options.Refresh {
 						log.Println("checkCacheAndLoad: --refresh flag set")
-						return refreshRequestMsg{FullRefresh: false}
-					}
-
-					// Check if previous indexing was incomplete (user quit mid-indexing)
-					if !m.cache.IsComplete() {
+						nextMsg = refreshRequestMsg{FullRefresh: false}
+					} else if !m.cache.IsComplete() {
+						// Check if previous indexing was incomplete (user quit mid-indexing)
 						log.Println("checkCacheAndLoad: Cache is incomplete, resuming full index...")
-						return resumeFullIndexMsg{}
+						nextMsg = resumeFullIndexMsg{}
+					} else if m.cache.IsStale(24 * time.Hour) {
+						// Start background refresh if cache is stale
+						nextMsg = refreshRequestMsg{FullRefresh: false}
+					} else {
+						nextMsg = recentIssuesMsg{}
 					}
 
-					// Start background refresh if cache is stale
-					if m.cache.IsStale(24 * time.Hour) {
-						return refreshRequestMsg{FullRefresh: false}
+					// Return the indexer via message to be set in Update() - avoids data race
+					return cacheReadyMsg{
+						indexer:   indexer,
+						bgIndexer: bgIndexer,
+						nextMsg:   nextMsg,
 					}
-
-					return recentIssuesMsg{}
 				}
 			}
 		}
@@ -686,8 +687,7 @@ func (m *Model) startFullIndex() tea.Cmd {
 			return indexErrorMsg{Err: err}
 		}
 		log.Println("startFullIndex: Indexer created")
-		m.indexer = indexer
-		m.bgIndexer = NewBackgroundIndexer(indexer, m.client, m.cache)
+		bgIndexer := NewBackgroundIndexer(indexer, m.client, m.cache)
 
 		// Initialize cache metadata
 		metadata := &CacheMetadata{
@@ -698,16 +698,16 @@ func (m *Model) startFullIndex() tea.Cmd {
 
 		// Start background indexing
 		log.Println("startFullIndex: Starting background indexing...")
-		bgProgressChan, err := m.bgIndexer.StartFullIndex()
+		bgProgressChan, err := bgIndexer.StartFullIndex()
 		if err != nil {
 			log.Printf("startFullIndex: Error starting background indexer: %v", err)
 			return indexErrorMsg{Err: err}
 		}
 		log.Println("startFullIndex: Background indexer started")
 
-		m.isIndexing = true
-
 		// Forward progress updates to our channel
+		// Note: We use the local progressChan reference which is safe
+		progressChan := m.progressChan
 		go func() {
 			log.Println("startFullIndex: Progress goroutine started")
 			for p := range bgProgressChan {
@@ -719,17 +719,19 @@ func (m *Model) startFullIndex() tea.Cmd {
 					Err:     p.Err,
 				}
 				select {
-				case m.progressChan <- msg:
+				case progressChan <- msg:
 				default:
 					// Channel full, skip
 				}
 			}
 		}()
 
-		// Stay on loading screen until first data arrives
-		m.currentScreen = loadingScreen
-		log.Println("startFullIndex: Returning from startFullIndex, screen set to loading")
-		return nil
+		log.Println("startFullIndex: Returning indexerCreatedMsg")
+		// Return the indexer references to be set in Update() - avoids data race
+		return indexerCreatedMsg{
+			indexer:   indexer,
+			bgIndexer: bgIndexer,
+		}
 	}
 }
 
@@ -743,6 +745,10 @@ func (m *Model) resumeFullIndex() tea.Cmd {
 			return indexErrorMsg{Err: fmt.Errorf("background indexer not initialized")}
 		}
 
+		// Capture references for use in goroutine
+		bgIndexer := m.bgIndexer
+		progressChan := m.progressChan
+
 		// Get the saved cursor and progress from cache
 		cursor, indexedCount, _ := m.cache.GetResumeCursor()
 		log.Printf("resumeFullIndex: Resume cursor=%q, indexedCount=%d", cursor, indexedCount)
@@ -753,10 +759,10 @@ func (m *Model) resumeFullIndex() tea.Cmd {
 
 		if cursor != "" && indexedCount > 0 {
 			log.Printf("resumeFullIndex: Resuming from cursor, %d issues already indexed", indexedCount)
-			bgProgressChan, err = m.bgIndexer.ResumeFullIndex(cursor, indexedCount)
+			bgProgressChan, err = bgIndexer.ResumeFullIndex(cursor, indexedCount)
 		} else {
 			log.Println("resumeFullIndex: No valid cursor, starting fresh full index")
-			bgProgressChan, err = m.bgIndexer.StartFullIndex()
+			bgProgressChan, err = bgIndexer.StartFullIndex()
 		}
 
 		if err != nil {
@@ -765,9 +771,8 @@ func (m *Model) resumeFullIndex() tea.Cmd {
 		}
 		log.Println("resumeFullIndex: Background indexer started")
 
-		m.isIndexing = true
-
 		// Forward progress updates to our channel
+		// Note: We use the captured progressChan reference which is safe
 		go func() {
 			log.Println("resumeFullIndex: Progress goroutine started")
 			for p := range bgProgressChan {
@@ -779,16 +784,17 @@ func (m *Model) resumeFullIndex() tea.Cmd {
 					Err:     p.Err,
 				}
 				select {
-				case m.progressChan <- msg:
+				case progressChan <- msg:
 				default:
 					// Channel full, skip
 				}
 			}
 		}()
 
+		// Return a message to set isIndexing flag in Update()
 		// Stay on issue list screen (we already have cached data)
-		log.Println("resumeFullIndex: Returning, staying on issue list screen")
-		return nil
+		log.Println("resumeFullIndex: Returning indexingStartedMsg")
+		return indexingStartedMsg{}
 	}
 }
 
@@ -1117,9 +1123,36 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case cacheReadyMsg:
+		// Set indexer references synchronously in Update() to avoid data races
+		log.Println("Update: Received cacheReadyMsg, setting indexer references")
+		m.indexer = msg.indexer
+		m.bgIndexer = msg.bgIndexer
+		m.hasData = true
+		m.currentScreen = selectIssueScreen
+		m.loadIssuesFromCache()
+		m.refreshIssueListForced()
+		log.Println("Update: Indexer set, processing follow-up message")
+
+		// Process the follow-up message
+		if msg.nextMsg != nil {
+			return m.Update(msg.nextMsg)
+		}
+		return m, nil
+
 	case startFullIndexMsg:
 		log.Println("Update: Received startFullIndexMsg, starting full index...")
 		return m, m.startFullIndex()
+
+	case indexerCreatedMsg:
+		// Set indexer references synchronously in Update() to avoid data races
+		log.Println("Update: Received indexerCreatedMsg, setting indexer references")
+		m.indexer = msg.indexer
+		m.bgIndexer = msg.bgIndexer
+		m.isIndexing = true
+		m.currentScreen = loadingScreen
+		log.Println("Update: Indexer set, screen set to loading")
+		return m, nil
 
 	case resumeFullIndexMsg:
 		// Resume incomplete indexing - show cached data while continuing to index
@@ -1127,6 +1160,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loadIssuesFromCache()
 		m.refreshIssueListForced()
 		return m, m.resumeFullIndex()
+
+	case indexingStartedMsg:
+		// Background indexing has started (from resume)
+		log.Println("Update: Received indexingStartedMsg, setting isIndexing flag")
+		m.isIndexing = true
+		return m, nil
 
 	case indexErrorMsg:
 		m.err = msg.Err
@@ -1520,17 +1559,22 @@ func (m *Model) startRefresh(fullRefresh bool) tea.Cmd {
 			return refreshErrorMsg{Err: fmt.Errorf("indexer not initialized")}
 		}
 
+		// Capture references for use in goroutine
+		bgIndexer := m.bgIndexer
+		refreshChan := m.refreshChan
+
 		var since time.Time
 		if !fullRefresh {
 			since = time.Now().Add(-24 * time.Hour)
 		}
 
-		bgProgressChan, err := m.bgIndexer.StartRefresh(since)
+		bgProgressChan, err := bgIndexer.StartRefresh(since)
 		if err != nil {
 			return refreshErrorMsg{Err: err}
 		}
 
 		// Forward progress updates to our channel
+		// Note: We use the captured refreshChan reference which is safe
 		go func() {
 			for p := range bgProgressChan {
 				msg := refreshProgressMsg{
@@ -1542,7 +1586,7 @@ func (m *Model) startRefresh(fullRefresh bool) tea.Cmd {
 					Err:           p.Err,
 				}
 				select {
-				case m.refreshChan <- msg:
+				case refreshChan <- msg:
 				default:
 					// Channel full, skip
 				}

@@ -6,6 +6,7 @@ import (
 
 	"github.com/blevesearch/bleve/v2"
 	"github.com/charmbracelet/bubbles/list"
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // GitHubIssue represents a document in our index and cache
@@ -46,6 +47,25 @@ type (
 	}
 	startFullIndexMsg  struct{}
 	resumeFullIndexMsg struct{} // Resume incomplete indexing (keeps existing cache data)
+
+	// cacheReadyMsg is sent when cache is loaded and indexer is ready
+	// This carries the indexer references to be set in Update() to avoid data races
+	cacheReadyMsg struct {
+		indexer   *Indexer
+		bgIndexer *BackgroundIndexer
+		nextMsg   tea.Msg // The follow-up message to process (refresh, resume, etc.)
+	}
+
+	// indexerCreatedMsg is sent when a new indexer is created during full index
+	// This carries the indexer references and signals that indexing has started
+	indexerCreatedMsg struct {
+		indexer   *Indexer
+		bgIndexer *BackgroundIndexer
+	}
+
+	// indexingStartedMsg signals that background indexing has been started
+	// Used by resumeFullIndex to set isIndexing flag in Update()
+	indexingStartedMsg struct{}
 
 	// Cache messages
 	cacheLoadedMsg struct {
