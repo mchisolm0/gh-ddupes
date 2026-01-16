@@ -90,6 +90,9 @@ type (
 	duplicatesMsg struct {
 		duplicates []DuplicateResult
 	}
+	duplicatesErrorMsg struct {
+		Err error
+	}
 
 	// Refresh messages
 	refreshRequestMsg struct {

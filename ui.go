@@ -1341,6 +1341,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.initSourceIssueViewport() // Initialize source issue viewport
 		return m, nil
 
+	case duplicatesErrorMsg:
+		m.setErrorMessage(fmt.Sprintf("Search failed: %v", msg.Err))
+		m.currentScreen = selectIssueScreen
+		return m, nil
+
 	case refreshRequestMsg:
 		return m.handleRefreshRequest(msg)
 
@@ -1801,13 +1806,13 @@ func (m *Model) clearCache() tea.Cmd {
 func (m *Model) findDuplicates(issue GitHubIssue) tea.Cmd {
 	return func() tea.Msg {
 		if m.indexer == nil {
-			return fmt.Errorf("indexer not initialized")
+			return duplicatesErrorMsg{Err: fmt.Errorf("indexer not initialized")}
 		}
 
 		// Get keyword-based results from Bleve
 		keywordResults, err := m.indexer.FindDuplicates(issue, 20)
 		if err != nil {
-			return fmt.Errorf("finding duplicates: %w", err)
+			return duplicatesErrorMsg{Err: fmt.Errorf("finding duplicates: %w", err)}
 		}
 
 		// If semantic search is enabled and available, do hybrid search
