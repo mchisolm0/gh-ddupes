@@ -956,8 +956,8 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 
 	cursor := ""
 	first := bi.batchSize
-	var newIssues []GitHubIssue
-	var updatedIssues []GitHubIssue
+	totalNewIssues := 0
+	totalUpdatedIssues := 0
 
 	for {
 		select {
@@ -984,12 +984,16 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 			progressChan <- refreshProgressMsg{
 				Progress:      indexed,
 				Total:         totalToRefresh,
-				NewIssues:     len(newIssues),
-				UpdatedIssues: len(updatedIssues),
+				NewIssues:     totalNewIssues,
+				UpdatedIssues: totalUpdatedIssues,
 				Done:          true,
 			}
 			return
 		}
+
+		// Track issues for this page only
+		var pageNewIssues []GitHubIssue
+		var pageUpdatedIssues []GitHubIssue
 
 		for _, gqlIssue := range response.Repository.Issues.Nodes {
 			issue := ConvertToGitHubIssue(gqlIssue)
@@ -999,35 +1003,39 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 			doc, _ := bi.indexer.index.Document(docID)
 
 			if doc != nil { // Issue exists, update it
-				updatedIssues = append(updatedIssues, issue)
+				pageUpdatedIssues = append(pageUpdatedIssues, issue)
 				if err := bi.indexer.UpdateSingle(issue); err != nil {
 					log.Printf("Warning: Could not update issue #%d in index: %v", issue.Number, err)
 				}
 			} else { // New issue, index it
-				newIssues = append(newIssues, issue)
+				pageNewIssues = append(pageNewIssues, issue)
 				if err := bi.indexer.IndexSingle(issue); err != nil {
 					log.Printf("Warning: Could not index new issue #%d: %v", issue.Number, err)
 				}
 			}
 		}
 
-		// Save updates and new issues to cache using new BoltDB API
-		if len(updatedIssues) > 0 {
-			if err := bi.cache.UpdateIssues(updatedIssues); err != nil {
+		// Save only this page's updates and new issues to cache
+		if len(pageUpdatedIssues) > 0 {
+			if err := bi.cache.UpdateIssues(pageUpdatedIssues); err != nil {
 				log.Printf("Warning: Could not update cache for updated issues: %v", err)
 			}
 		}
-		if len(newIssues) > 0 {
-			if err := bi.cache.UpdateIssues(newIssues); err != nil {
+		if len(pageNewIssues) > 0 {
+			if err := bi.cache.UpdateIssues(pageNewIssues); err != nil {
 				log.Printf("Warning: Could not update cache for new issues: %v", err)
 			}
 		}
 
+		// Accumulate totals for progress reporting
+		totalNewIssues += len(pageNewIssues)
+		totalUpdatedIssues += len(pageUpdatedIssues)
+
 		// Update progress
 		bi.progress.mu.Lock()
 		bi.progress.Indexed += len(response.Repository.Issues.Nodes)
-		bi.progress.NewIssues = len(newIssues)
-		bi.progress.UpdatedIssues = len(updatedIssues)
+		bi.progress.NewIssues = totalNewIssues
+		bi.progress.UpdatedIssues = totalUpdatedIssues
 		bi.progress.LastUpdate = time.Now()
 		currentIndexed := bi.progress.Indexed
 		bi.progress.mu.Unlock()
@@ -1036,8 +1044,8 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 		progressChan <- refreshProgressMsg{
 			Progress:      currentIndexed,
 			Total:         totalToRefresh,
-			NewIssues:     len(newIssues),
-			UpdatedIssues: len(updatedIssues),
+			NewIssues:     totalNewIssues,
+			UpdatedIssues: totalUpdatedIssues,
 			Done:          !response.Repository.Issues.PageInfo.HasNextPage,
 		}
 
@@ -1055,7 +1063,7 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 			bi.progress.IsComplete = true
 			bi.progress.mu.Unlock()
 
-			log.Printf("Refresh complete: %d new, %d updated", len(newIssues), len(updatedIssues))
+			log.Printf("Refresh complete: %d new, %d updated", totalNewIssues, totalUpdatedIssues)
 			return
 		}
 
