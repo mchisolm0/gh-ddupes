@@ -653,6 +653,7 @@ type BackgroundIndexer struct {
 	doneChan   chan struct{}
 	mu         sync.RWMutex
 	isRunning  bool
+	cancelled  bool // protects against double-close of cancelChan
 }
 
 // ProgressTracker tracks indexing progress
@@ -718,6 +719,11 @@ func (bi *BackgroundIndexer) ResumeFullIndex(cursor string, startCount int) (<-c
 		return nil, fmt.Errorf("indexing already in progress")
 	}
 	bi.isRunning = true
+	// Reset cancel state for new operation
+	if bi.cancelled {
+		bi.cancelChan = make(chan struct{})
+		bi.cancelled = false
+	}
 	bi.mu.Unlock()
 
 	progressChan := make(chan indexProgressMsg, 10)
@@ -898,6 +904,11 @@ func (bi *BackgroundIndexer) StartRefresh(since time.Time) (<-chan refreshProgre
 		return nil, fmt.Errorf("indexing already in progress")
 	}
 	bi.isRunning = true
+	// Reset cancel state for new operation
+	if bi.cancelled {
+		bi.cancelChan = make(chan struct{})
+		bi.cancelled = false
+	}
 	bi.mu.Unlock()
 
 	progressChan := make(chan refreshProgressMsg, 10)
@@ -1074,9 +1085,13 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 
 // Cancel cancels any running background operation
 func (bi *BackgroundIndexer) Cancel() {
-	close(bi.cancelChan)
+	bi.mu.Lock()
+	if !bi.cancelled {
+		bi.cancelled = true
+		close(bi.cancelChan)
+	}
+	bi.mu.Unlock()
 	bi.wg.Wait()
-	bi.cancelChan = make(chan struct{})
 }
 
 // Wait waits for background operations to complete
