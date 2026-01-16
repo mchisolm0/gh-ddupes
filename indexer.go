@@ -5,12 +5,134 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/blevesearch/bleve/v2"
 	"github.com/blevesearch/bleve/v2/mapping"
+	"github.com/blevesearch/bleve/v2/search/query"
 )
+
+// Text preprocessing regular expressions (compiled once for performance)
+var (
+	// HTML/XML tags: <tag>, </tag>, <tag attr="value">
+	htmlTagRegex = regexp.MustCompile(`<[^>]+>`)
+	// Markdown images: ![alt](url)
+	markdownImageRegex = regexp.MustCompile(`!\[[^\]]*\]\([^)]+\)`)
+	// Markdown links: [text](url) - extract text, remove URL
+	markdownLinkRegex = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
+	// URLs: http(s)://...
+	urlRegex = regexp.MustCompile(`https?://[^\s\)]+`)
+	// Code blocks: ```...``` (multiline)
+	codeBlockRegex = regexp.MustCompile("(?s)```[^`]*```")
+	// Inline code: `...`
+	inlineCodeRegex = regexp.MustCompile("`[^`]+`")
+	// Multiple whitespace
+	multiSpaceRegex = regexp.MustCompile(`\s+`)
+	// Tag terms extraction: <think>, </think>, [THINK], etc.
+	tagTermRegex = regexp.MustCompile(`</?(\w+)>|\[(\w+)\]`)
+)
+
+// preprocessText cleans text for better duplicate matching
+// Removes HTML tags, URLs, code blocks, and normalizes whitespace
+func preprocessText(text string) string {
+	// Remove code blocks first (they can contain other patterns)
+	text = codeBlockRegex.ReplaceAllString(text, " ")
+	text = inlineCodeRegex.ReplaceAllString(text, " ")
+
+	// Remove markdown images
+	text = markdownImageRegex.ReplaceAllString(text, " ")
+
+	// Convert markdown links to just text
+	text = markdownLinkRegex.ReplaceAllString(text, "$1")
+
+	// Remove URLs
+	text = urlRegex.ReplaceAllString(text, " ")
+
+	// Remove HTML tags (but extract terms first - done separately)
+	text = htmlTagRegex.ReplaceAllString(text, " ")
+
+	// Normalize whitespace
+	text = multiSpaceRegex.ReplaceAllString(text, " ")
+	text = strings.TrimSpace(text)
+
+	return text
+}
+
+// extractTagTerms extracts meaningful terms from HTML-like tags
+// Examples: <think> -> "think", </thinking> -> "thinking", [THINK] -> "think"
+func extractTagTerms(text string) []string {
+	matches := tagTermRegex.FindAllStringSubmatch(text, -1)
+	seen := make(map[string]bool)
+	var terms []string
+
+	for _, match := range matches {
+		// match[1] is from <tag> pattern, match[2] is from [TAG] pattern
+		term := match[1]
+		if term == "" {
+			term = match[2]
+		}
+		if term != "" {
+			term = strings.ToLower(term)
+			if !seen[term] {
+				seen[term] = true
+				terms = append(terms, term)
+			}
+		}
+	}
+
+	return terms
+}
+
+// labelMatchScore calculates similarity between two sets of labels
+// Returns a score from 0.0 to 1.0+ based on matches
+func labelMatchScore(sourceLabels, targetLabels []string) float64 {
+	if len(sourceLabels) == 0 || len(targetLabels) == 0 {
+		return 0.0
+	}
+
+	score := 0.0
+	for _, source := range sourceLabels {
+		sourceLower := strings.ToLower(source)
+		for _, target := range targetLabels {
+			targetLower := strings.ToLower(target)
+
+			if sourceLower == targetLower {
+				score += 1.0 // Exact match
+			} else if isHierarchicalMatch(sourceLower, targetLower) {
+				score += 0.7 // Hierarchical match (e.g., "area:ai" matches "area:ai/lmstudio")
+			} else if sharePrefix(sourceLower, targetLower) {
+				score += 0.3 // Same category prefix (e.g., "area:ai" and "area:editor")
+			}
+		}
+	}
+
+	// Normalize by the number of source labels
+	return score / float64(len(sourceLabels))
+}
+
+// isHierarchicalMatch checks if labels are hierarchically related
+// "area:ai/lmstudio" matches "area:ai" (child matches parent)
+// "area:ai" matches "area:ai/lmstudio" (parent matches child)
+func isHierarchicalMatch(a, b string) bool {
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+// sharePrefix checks if two labels share a common category prefix
+// "area:ai" and "area:editor" both have "area:" prefix
+func sharePrefix(a, b string) bool {
+	// Find the colon prefix
+	aIdx := strings.Index(a, ":")
+	bIdx := strings.Index(b, ":")
+
+	if aIdx == -1 || bIdx == -1 {
+		return false
+	}
+
+	return a[:aIdx] == b[:bIdx]
+}
 
 // Indexer manages the Bleve search index
 type Indexer struct {
@@ -68,9 +190,9 @@ func NewIndexer(owner, repo, indexPath string) (*Indexer, error) {
 func CreateIndexMapping() mapping.IndexMapping {
 	issueMapping := bleve.NewDocumentMapping()
 
-	// Title: high boost, keyword analyzer for exact-ish matching
+	// Title: standard analyzer for tokenized matching (not keyword which treats entire title as one token)
 	titleField := bleve.NewTextFieldMapping()
-	titleField.Analyzer = "keyword"
+	titleField.Analyzer = "standard"
 	issueMapping.AddFieldMappingsAt("title", titleField)
 
 	// Labels: medium boost
@@ -186,6 +308,11 @@ func (i *Indexer) DocCount() int {
 }
 
 // FindDuplicates finds issues similar to the given source issue
+// Uses improved scoring with:
+// - Preprocessed text (no HTML, URLs, code blocks)
+// - Tag term extraction (<think> -> "think")
+// - Label matching with hierarchical support
+// - State bonus (closed issues rank higher as likely canonical references)
 func (i *Indexer) FindDuplicates(source GitHubIssue, limit int) ([]DuplicateResult, error) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
@@ -196,23 +323,55 @@ func (i *Indexer) FindDuplicates(source GitHubIssue, limit int) ([]DuplicateResu
 
 	sourceID := fmt.Sprintf("%d", source.Number)
 
-	// Build a query from the source issue's content
-	// Combine title (weighted higher) and body for the search
-	searchText := source.Title + " " + source.Title + " " + source.Body // Title repeated for weight
+	// Preprocess title and body for better matching
+	titleText := preprocessText(source.Title)
+	bodyText := preprocessText(source.Body)
 
-	// Use a match query on the combined content
-	query := bleve.NewMatchQuery(searchText)
-	query.SetField("title") // Search in title field
+	// Extract meaningful terms from tags like <think>, [THINKING], etc.
+	tagTerms := extractTagTerms(source.Title + " " + source.Body)
 
-	// Also search in body
-	bodyQuery := bleve.NewMatchQuery(searchText)
-	bodyQuery.SetField("body")
+	// Build queries with proper boosting
+	var queries []query.Query
 
-	// Combine with disjunction (OR)
-	disjunction := bleve.NewDisjunctionQuery(query, bodyQuery)
+	// Title query (highest weight - 3x boost)
+	if titleText != "" {
+		titleQuery := bleve.NewMatchQuery(titleText)
+		titleQuery.SetField("title")
+		titleQuery.SetBoost(3.0)
+		queries = append(queries, titleQuery)
+	}
+
+	// Body query (standard weight)
+	if bodyText != "" {
+		bodyQuery := bleve.NewMatchQuery(bodyText)
+		bodyQuery.SetField("body")
+		bodyQuery.SetBoost(1.0)
+		queries = append(queries, bodyQuery)
+	}
+
+	// Tag terms query (high weight - extracted terms like "think", "thinking")
+	if len(tagTerms) > 0 {
+		tagQuery := bleve.NewMatchQuery(strings.Join(tagTerms, " "))
+		tagQuery.SetBoost(2.0)
+		queries = append(queries, tagQuery)
+	}
+
+	// Label query (medium-high weight)
+	if len(source.Labels) > 0 {
+		labelQuery := bleve.NewMatchQuery(strings.Join(source.Labels, " "))
+		labelQuery.SetField("labels")
+		labelQuery.SetBoost(1.5)
+		queries = append(queries, labelQuery)
+	}
+
+	// Combine with disjunction (OR) - scoring rewards multiple field matches
+	if len(queries) == 0 {
+		return nil, fmt.Errorf("no searchable content in source issue")
+	}
+	disjunction := bleve.NewDisjunctionQuery(queries...)
 
 	searchReq := bleve.NewSearchRequest(disjunction)
-	searchReq.Size = limit + 1 // +1 to account for the source issue
+	searchReq.Size = limit * 2 // Fetch more to allow for re-ranking
 	searchReq.Fields = []string{"*"}
 
 	results, err := i.index.Search(searchReq)
@@ -220,8 +379,16 @@ func (i *Indexer) FindDuplicates(source GitHubIssue, limit int) ([]DuplicateResu
 		return nil, fmt.Errorf("search failed: %w", err)
 	}
 
-	var duplicates []DuplicateResult
-	maxScore := results.MaxScore
+	// Collect candidates with enhanced scoring
+	type scoredResult struct {
+		issue      GitHubIssue
+		textScore  float64
+		labelScore float64
+		stateBonus float64
+		finalScore float64
+	}
+
+	var candidates []scoredResult
 
 	for _, hit := range results.Hits {
 		// Skip the source issue itself
@@ -266,15 +433,62 @@ func (i *Indexer) FindDuplicates(source GitHubIssue, limit int) ([]DuplicateResu
 			}
 		}
 
+		// Calculate enhanced scoring
+		textScore := hit.Score
+
+		// Label matching score (hierarchical support)
+		labelScore := labelMatchScore(source.Labels, issue.Labels)
+
+		// State bonus: closed issues get boost (likely canonical/resolved references)
+		stateBonus := 0.0
+		if strings.ToLower(state) == "closed" {
+			stateBonus = 0.1 // 10% proportional bonus
+		}
+
+		// Combined score:
+		// - 60% from text similarity (Bleve score)
+		// - 30% from label matching
+		// - 10% state bonus (proportional to text score)
+		finalScore := (textScore * 0.7) + (labelScore * textScore * 0.2) + (stateBonus * textScore)
+
+		candidates = append(candidates, scoredResult{
+			issue:      issue,
+			textScore:  textScore,
+			labelScore: labelScore,
+			stateBonus: stateBonus,
+			finalScore: finalScore,
+		})
+	}
+
+	// Sort by final score (descending)
+	for i := 0; i < len(candidates)-1; i++ {
+		for j := i + 1; j < len(candidates); j++ {
+			if candidates[j].finalScore > candidates[i].finalScore {
+				candidates[i], candidates[j] = candidates[j], candidates[i]
+			}
+		}
+	}
+
+	// Find max score for normalization
+	maxScore := 0.0
+	for _, c := range candidates {
+		if c.finalScore > maxScore {
+			maxScore = c.finalScore
+		}
+	}
+
+	// Build final results
+	var duplicates []DuplicateResult
+	for _, c := range candidates {
 		// Calculate normalized similarity score (0-100%)
 		similarity := 0.0
 		if maxScore > 0 {
-			similarity = (hit.Score / maxScore) * 100
+			similarity = (c.finalScore / maxScore) * 100
 		}
 
 		duplicates = append(duplicates, DuplicateResult{
-			Issue:      issue,
-			Score:      hit.Score,
+			Issue:      c.issue,
+			Score:      c.finalScore,
 			MatchScore: fmt.Sprintf("%.1f%%", similarity),
 		})
 
