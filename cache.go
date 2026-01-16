@@ -98,8 +98,12 @@ func NewCacheManager(owner, repo string) (*CacheManager, error) {
 	}
 
 	// Open or create the database
-	db, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: 1 * time.Second})
+	db, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: 3 * time.Second})
 	if err != nil {
+		// Check if this is a timeout error (likely another instance running)
+		if err.Error() == "timeout" {
+			return nil, fmt.Errorf("database is locked - another gh-ddupes instance is likely running.\n\nTo fix this:\n  1. Close the other gh-ddupes window, or\n  2. Run: pkill -f gh-ddupes")
+		}
 		return nil, fmt.Errorf("opening cache database: %w", err)
 	}
 

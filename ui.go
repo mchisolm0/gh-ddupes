@@ -1474,11 +1474,30 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.refreshIssueListForced() // Restore full list if input is empty
 			}
 			return m, nil
+		case "ctrl+v":
+			// Paste from clipboard - extract digits from pasted content
+			if pasted, err := clipboard.ReadAll(); err == nil && pasted != "" {
+				digits := extractDigits(pasted)
+				if digits != "" {
+					m.issueNumberInput += digits
+					m.filterIssuesByNumber(m.issueNumberInput)
+				}
+			}
+			return m, nil
 		case "ctrl+c":
 			return m, tea.Quit
 		default:
-			// Only accept digits
-			if len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
+			// Handle pasted text or typed digits
+			// When pasting via terminal (cmd+v on macOS), text comes as a multi-char key event
+			if len(key) > 1 {
+				// Multi-character input - likely a paste, extract digits
+				digits := extractDigits(key)
+				if digits != "" {
+					m.issueNumberInput += digits
+					m.filterIssuesByNumber(m.issueNumberInput)
+				}
+			} else if len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
+				// Single digit typed
 				m.issueNumberInput += key
 				m.filterIssuesByNumber(m.issueNumberInput)
 			}
@@ -2467,6 +2486,18 @@ func abs(x int) int {
 	return x
 }
 
+// extractDigits extracts all digits from a string.
+// Handles common formats like "#123", "123", "issue #123", URLs with issue numbers, etc.
+func extractDigits(s string) string {
+	var digits strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			digits.WriteRune(r)
+		}
+	}
+	return digits.String()
+}
+
 // helpView shows the help screen
 func (m *Model) helpView() string {
 	var content strings.Builder
@@ -2485,7 +2516,7 @@ func (m *Model) helpView() string {
 		{"ctrl+g", "Toggle top/bottom"},
 		{"ctrl+d", "Page down"},
 		{"ctrl+u", "Page up"},
-		{"#", "Jump to issue by number"},
+		{"#", "Jump to issue by number (paste supported)"},
 		{"", ""},
 		{"Filtering", ""},
 		{"Tab", "Cycle filter (all/open/closed)"},
