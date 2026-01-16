@@ -192,6 +192,10 @@ type Model struct {
 	leftPanelFocused    bool           // True if left panel has focus (for scrolling)
 	sidebarVisible      bool           // True if sidebar (left panel) is visible
 
+	// Markdown rendering cache
+	mdRenderer      *glamour.TermRenderer // Cached markdown renderer
+	mdRendererWidth int                   // Width the renderer was created for
+
 	// Status message
 	statusMessage     string
 	statusMessageTime time.Time
@@ -1077,7 +1081,7 @@ func (m *Model) buildSourceIssueContent(width int) string {
 	content.WriteString(metaStyle.Render("Description:"))
 	content.WriteString("\n")
 	if issue.Body != "" {
-		bodyRendered := renderMarkdown(issue.Body, width)
+		bodyRendered := m.renderMarkdown(issue.Body, width)
 		content.WriteString(bodyRendered)
 	} else {
 		content.WriteString(metaStyle.Render("(No description)"))
@@ -1088,7 +1092,7 @@ func (m *Model) buildSourceIssueContent(width int) string {
 		content.WriteString("\n\n")
 		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments (%d):", issue.CommentCount)))
 		content.WriteString("\n")
-		commentsRendered := renderMarkdown(issue.Comments, width)
+		commentsRendered := m.renderMarkdown(issue.Comments, width)
 		content.WriteString(commentsRendered)
 	}
 
@@ -2349,7 +2353,7 @@ func (m *Model) buildExpandedDuplicateContent(width int) string {
 	content.WriteString(metaStyle.Render("Description:"))
 	content.WriteString("\n")
 	if issue.Body != "" {
-		bodyRendered := renderMarkdown(issue.Body, width-4)
+		bodyRendered := m.renderMarkdown(issue.Body, width-4)
 		content.WriteString(bodyRendered)
 	} else {
 		content.WriteString(metaStyle.Render("(No description)"))
@@ -2360,7 +2364,7 @@ func (m *Model) buildExpandedDuplicateContent(width int) string {
 		content.WriteString("\n\n")
 		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments (%d):", issue.CommentCount)))
 		content.WriteString("\n")
-		commentsRendered := renderMarkdown(issue.Comments, width-4)
+		commentsRendered := m.renderMarkdown(issue.Comments, width-4)
 		content.WriteString(commentsRendered)
 	}
 
@@ -2402,24 +2406,45 @@ func wrapText(text string, width int) string {
 	return result.String()
 }
 
-// renderMarkdown renders markdown content using glamour with proper word wrapping.
-// Falls back to plain text wrapping if glamour fails.
-func renderMarkdown(content string, width int) string {
-	if content == "" {
-		return ""
-	}
-
+// getMarkdownRenderer returns a cached markdown renderer, creating or updating it if needed.
+// The renderer is cached and reused as long as the width doesn't change significantly.
+func (m *Model) getMarkdownRenderer(width int) *glamour.TermRenderer {
 	// Ensure minimum width for glamour
 	if width < 20 {
 		width = 20
 	}
 
-	// Create a new renderer with auto style detection and word wrapping
+	// Reuse cached renderer if width is close enough (within 10 chars)
+	// This avoids recreating the renderer for minor width changes
+	if m.mdRenderer != nil && abs(m.mdRendererWidth-width) < 10 {
+		return m.mdRenderer
+	}
+
+	// Create new renderer with the specified width
 	r, err := glamour.NewTermRenderer(
 		glamour.WithAutoStyle(),
 		glamour.WithWordWrap(width),
 	)
 	if err != nil {
+		log.Printf("getMarkdownRenderer: failed to create renderer: %v", err)
+		return nil
+	}
+
+	// Cache the renderer
+	m.mdRenderer = r
+	m.mdRendererWidth = width
+	return r
+}
+
+// renderMarkdown renders markdown content using the cached glamour renderer.
+// Falls back to plain text wrapping if glamour fails.
+func (m *Model) renderMarkdown(content string, width int) string {
+	if content == "" {
+		return ""
+	}
+
+	r := m.getMarkdownRenderer(width)
+	if r == nil {
 		// Fall back to plain text wrapping
 		return wrapText(content, width)
 	}
@@ -2432,6 +2457,14 @@ func renderMarkdown(content string, width int) string {
 
 	// Trim trailing whitespace that glamour adds
 	return strings.TrimSpace(rendered)
+}
+
+// abs returns the absolute value of an integer
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // helpView shows the help screen
