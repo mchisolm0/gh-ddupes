@@ -124,6 +124,20 @@ type (
 		Attempt  int
 		MaxRetry int
 	}
+
+	// Semantic search messages
+	semanticIndexReadyMsg struct {
+		Index    *SemanticIndex
+		Provider EmbeddingProvider
+	}
+	semanticIndexErrorMsg struct {
+		Err error
+	}
+	semanticIndexProgressMsg struct {
+		Current int
+		Total   int
+		Done    bool
+	}
 )
 
 // Screen types
