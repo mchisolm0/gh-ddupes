@@ -938,7 +938,7 @@ func (m *Model) createIssueList(issues []GitHubIssue) list.Model {
 	}
 	l := list.New(items, list.NewDefaultDelegate(), width, height-5)
 	l.SetStatusBarItemName("issue", "issues")
-	l.Title = fmt.Sprintf("Select an issue from %s/%s", m.owner, m.repo)
+	l.SetShowTitle(false) // Repo already shown in header
 	return l
 }
 
@@ -1002,10 +1002,12 @@ func (m *Model) initSourceIssueViewport() {
 	}
 	leftWidth := totalWidth * 40 / 100
 
-	// Calculate viewport height (account for panel header, border, and action hints)
-	viewportHeight := m.height - 12
-	if viewportHeight < 5 {
-		viewportHeight = 5
+	// Calculate viewport height dynamically
+	// Layout: header(3) + status(2) + panel_border(2) + panel_title(2) + action_hints(2) = 11
+	// But we want the panel to use as much space as possible
+	viewportHeight := m.height - 11
+	if viewportHeight < 10 {
+		viewportHeight = 10
 	}
 
 	// Build the content
@@ -1920,7 +1922,8 @@ func (m *Model) loadingView() string {
 func (m *Model) issueListView() string {
 	var content strings.Builder
 
-	content.WriteString(headerStyle.Render("gh-ddupes"))
+	// Header with repo name
+	content.WriteString(headerStyle.Render(fmt.Sprintf("gh-ddupes • %s/%s", m.owner, m.repo)))
 	content.WriteString("\n")
 	content.WriteString(statusStyle.Render(m.statusBar()))
 	content.WriteString("\n")
@@ -2038,8 +2041,14 @@ func (m *Model) renderSourceIssuePanel(width int) string {
 	// Add the scrollable viewport content
 	panel.WriteString(m.sourceIssueViewport.View())
 
-	// Apply panel border
-	return panelBorderStyle.Width(width).Render(panel.String())
+	// Calculate panel height to fill available space
+	panelHeight := m.height - 8 // header(3) + status(2) + action_hints(2) + margin(1)
+	if panelHeight < 10 {
+		panelHeight = 10
+	}
+
+	// Apply panel border with explicit height
+	return panelBorderStyle.Width(width).Height(panelHeight).Render(panel.String())
 }
 
 // renderDuplicatesPanel renders the right panel with duplicate candidates
@@ -2061,15 +2070,56 @@ func (m *Model) renderDuplicatesPanel(width int) string {
 		return panelBorderStyle.Width(width).Render(content.String())
 	}
 
-	// Render each duplicate
-	for i, dup := range m.duplicates {
-		if i >= 10 { // Limit display to 10 items
-			content.WriteString(metaStyle.Render(fmt.Sprintf("\n  ... and %d more", len(m.duplicates)-10)))
-			break
+	// Calculate how many items we can display
+	// Each item takes about 3-4 lines (number/score, title, optional labels, blank line)
+	panelHeight := m.height - 8 // header(3) + status(2) + action_hints(2) + margin(1)
+	if panelHeight < 10 {
+		panelHeight = 10
+	}
+	itemHeight := 4 // Average lines per item
+	visibleCount := panelHeight / itemHeight
+	if visibleCount < 3 {
+		visibleCount = 3
+	}
+	if visibleCount > len(m.duplicates) {
+		visibleCount = len(m.duplicates)
+	}
+
+	// Calculate visible window based on selection
+	selectedIdx := m.resultsList.Index()
+	startIdx := 0
+	endIdx := visibleCount
+
+	// Adjust window to keep selection visible
+	if selectedIdx >= endIdx {
+		// Selection is below visible area - scroll down
+		endIdx = selectedIdx + 1
+		startIdx = endIdx - visibleCount
+	}
+	if startIdx < 0 {
+		startIdx = 0
+		endIdx = visibleCount
+	}
+	if endIdx > len(m.duplicates) {
+		endIdx = len(m.duplicates)
+		startIdx = endIdx - visibleCount
+		if startIdx < 0 {
+			startIdx = 0
 		}
+	}
+
+	// Show scroll indicator if not at top
+	if startIdx > 0 {
+		content.WriteString(metaStyle.Render(fmt.Sprintf("  ↑ %d more above", startIdx)))
+		content.WriteString("\n")
+	}
+
+	// Render visible duplicates
+	for i := startIdx; i < endIdx; i++ {
+		dup := m.duplicates[i]
 
 		// Selection indicator
-		isSelected := i == m.resultsList.Index()
+		isSelected := i == selectedIdx
 		prefix := "  "
 		if isSelected {
 			prefix = "▸ "
@@ -2112,7 +2162,7 @@ func (m *Model) renderDuplicatesPanel(width int) string {
 		}
 		content.WriteString("\n")
 
-		// Labels (condensed)
+		// Labels (condensed) - only show for selected
 		if len(dup.Issue.Labels) > 0 && isSelected {
 			content.WriteString("    ")
 			for j, label := range dup.Issue.Labels {
@@ -2126,12 +2176,20 @@ func (m *Model) renderDuplicatesPanel(width int) string {
 			content.WriteString("\n")
 		}
 
-		if i < len(m.duplicates)-1 && i < 9 {
+		if i < endIdx-1 {
 			content.WriteString("\n")
 		}
 	}
 
-	return panelBorderStyle.Width(width).Render(content.String())
+	// Show scroll indicator if not at bottom
+	remaining := len(m.duplicates) - endIdx
+	if remaining > 0 {
+		content.WriteString("\n")
+		content.WriteString(metaStyle.Render(fmt.Sprintf("  ↓ %d more below", remaining)))
+	}
+
+	// Use consistent panel height (panelHeight already calculated above)
+	return panelBorderStyle.Width(width).Height(panelHeight).Render(content.String())
 }
 
 // renderExpandedDuplicatePanel renders a detailed view of the selected duplicate with scrolling
