@@ -522,15 +522,39 @@ func (i *Indexer) SearchAll(limit int) ([]GitHubIssue, error) {
 
 	var issues []GitHubIssue
 	for _, hit := range results.Hits {
-		issue := GitHubIssue{
-			Number: int(hit.Fields["number"].(float64)),
-			Title:  hit.Fields["title"].(string),
-			Body:   hit.Fields["body"].(string),
-			State:  hit.Fields["state"].(string),
+		// Safely extract fields with type checking to avoid panics
+		number := 0
+		if n, ok := hit.Fields["number"].(float64); ok {
+			number = int(n)
 		}
+
+		title := ""
+		if t, ok := hit.Fields["title"].(string); ok {
+			title = t
+		}
+
+		body := ""
+		if b, ok := hit.Fields["body"].(string); ok {
+			body = b
+		}
+
+		state := ""
+		if s, ok := hit.Fields["state"].(string); ok {
+			state = s
+		}
+
+		issue := GitHubIssue{
+			Number: number,
+			Title:  title,
+			Body:   body,
+			State:  state,
+		}
+
 		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
 			for _, l := range labels {
-				issue.Labels = append(issue.Labels, l.(string))
+				if labelStr, ok := l.(string); ok {
+					issue.Labels = append(issue.Labels, labelStr)
+				}
 			}
 		}
 		issues = append(issues, issue)
@@ -564,16 +588,39 @@ func (i *Indexer) SearchOpenIssues(limit int) ([]GitHubIssue, error) {
 
 	var issues []GitHubIssue
 	for _, hit := range results.Hits {
-		// The query ensures we only get open issues, so no need to check state here
-		issue := GitHubIssue{
-			Number: int(hit.Fields["number"].(float64)),
-			Title:  hit.Fields["title"].(string),
-			Body:   hit.Fields["body"].(string),
-			State:  hit.Fields["state"].(string),
+		// Safely extract fields with type checking to avoid panics
+		number := 0
+		if n, ok := hit.Fields["number"].(float64); ok {
+			number = int(n)
 		}
+
+		title := ""
+		if t, ok := hit.Fields["title"].(string); ok {
+			title = t
+		}
+
+		body := ""
+		if b, ok := hit.Fields["body"].(string); ok {
+			body = b
+		}
+
+		state := ""
+		if s, ok := hit.Fields["state"].(string); ok {
+			state = s
+		}
+
+		issue := GitHubIssue{
+			Number: number,
+			Title:  title,
+			Body:   body,
+			State:  state,
+		}
+
 		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
 			for _, l := range labels {
-				issue.Labels = append(issue.Labels, l.(string))
+				if labelStr, ok := l.(string); ok {
+					issue.Labels = append(issue.Labels, labelStr)
+				}
 			}
 		}
 		issues = append(issues, issue)
