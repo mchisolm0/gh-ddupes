@@ -185,6 +185,7 @@ type Model struct {
 	sourceIssueContent  string         // Pre-rendered content for viewport
 	sourceIssueViewport viewport.Model // Viewport for scrolling source issue
 	leftPanelFocused    bool           // True if left panel has focus (for scrolling)
+	sidebarVisible      bool           // True if sidebar (left panel) is visible
 
 	// Status message
 	statusMessage     string
@@ -1340,6 +1341,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resultsList = m.createResultsList(msg.duplicates)
 		m.currentScreen = showDuplicatesScreen
 		m.leftPanelFocused = false  // Start with right panel (duplicates list) focused
+		m.sidebarVisible = true     // Sidebar visible by default
 		m.initSourceIssueViewport() // Initialize source issue viewport
 		return m, nil
 
@@ -1549,6 +1551,22 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filterMode = m.filterMode.Next()
 			m.refreshIssueListForced() // User explicitly changed view, force update
 			m.setStatusMessage(fmt.Sprintf("Filter: %s", m.filterMode.String()))
+		}
+		return m, nil
+
+	case "b":
+		// Toggle sidebar visibility in duplicates screen
+		if m.currentScreen == showDuplicatesScreen {
+			m.sidebarVisible = !m.sidebarVisible
+			if m.sidebarVisible {
+				m.setStatusMessage("Sidebar visible")
+				// If sidebar becomes visible and was focused, keep focus
+			} else {
+				m.setStatusMessage("Sidebar hidden")
+				// If sidebar is hidden, ensure focus is on duplicates
+				m.leftPanelFocused = false
+			}
+			return m, nil
 		}
 		return m, nil
 
@@ -1974,35 +1992,58 @@ func (m *Model) duplicatesView() string {
 		return content.String()
 	}
 
-	// Calculate panel widths
+	// Calculate panel widths based on sidebar visibility
 	totalWidth := m.width - 4 // Account for margins
 	if totalWidth < 60 {
 		totalWidth = 60
 	}
-	leftWidth := totalWidth * 40 / 100  // 40% for source issue
-	rightWidth := totalWidth * 58 / 100 // 58% for duplicates (2% gap)
 
-	// Build left panel (source issue details)
-	leftPanel := m.renderSourceIssuePanel(leftWidth)
+	var panels string
+	if m.sidebarVisible {
+		// Split layout: 40% left, 58% right (2% gap)
+		leftWidth := totalWidth * 40 / 100
+		rightWidth := totalWidth * 58 / 100
 
-	// Build right panel - either expanded duplicate or list
-	var rightPanel string
-	if m.expandedDuplicate != nil {
-		rightPanel = m.renderExpandedDuplicatePanel(rightWidth)
+		// Build left panel (source issue details)
+		leftPanel := m.renderSourceIssuePanel(leftWidth)
+
+		// Build right panel - either expanded duplicate or list
+		var rightPanel string
+		if m.expandedDuplicate != nil {
+			rightPanel = m.renderExpandedDuplicatePanel(rightWidth)
+		} else {
+			rightPanel = m.renderDuplicatesPanel(rightWidth)
+		}
+
+		// Join panels horizontally
+		panels = lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, "  ", rightPanel)
 	} else {
-		rightPanel = m.renderDuplicatesPanel(rightWidth)
-	}
+		// Full width for duplicates panel
+		rightWidth := totalWidth
 
-	// Join panels horizontally
-	panels := lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, "  ", rightPanel)
+		// Build right panel - either expanded duplicate or list
+		if m.expandedDuplicate != nil {
+			panels = m.renderExpandedDuplicatePanel(rightWidth)
+		} else {
+			panels = m.renderDuplicatesPanel(rightWidth)
+		}
+	}
 	content.WriteString(panels)
 
-	// Action hints at the bottom (different hints based on expanded state)
+	// Action hints at the bottom (different hints based on expanded state and sidebar)
 	content.WriteString("\n")
 	if m.expandedDuplicate != nil {
-		content.WriteString(actionHintStyle.Render("  tab:switch panel  j/k:scroll  d:mark dup  C:comment  x:close  o:open  y:copy  enter/esc:back"))
+		if m.sidebarVisible {
+			content.WriteString(actionHintStyle.Render("  tab:switch  b:hide sidebar  j/k:scroll  d:mark dup  C:comment  x:close  o:open  y:copy  enter/esc:back"))
+		} else {
+			content.WriteString(actionHintStyle.Render("  b:show sidebar  j/k:scroll  d:mark dup  C:comment  x:close  o:open  y:copy  enter/esc:back"))
+		}
 	} else {
-		content.WriteString(actionHintStyle.Render("  tab:switch panel  enter:expand  d:mark dup  C:comment  x:close  o:open  y:copy  esc:back"))
+		if m.sidebarVisible {
+			content.WriteString(actionHintStyle.Render("  tab:switch  b:hide sidebar  enter:expand  d:mark dup  C:comment  x:close  o:open  y:copy  esc:back"))
+		} else {
+			content.WriteString(actionHintStyle.Render("  b:show sidebar  enter:expand  d:mark dup  C:comment  x:close  o:open  y:copy  esc:back"))
+		}
 	}
 
 	return lipgloss.NewStyle().
@@ -2387,6 +2428,7 @@ func (m *Model) helpView() string {
 		{"", ""},
 		{"Duplicate Actions (in duplicates view)", ""},
 		{"Tab", "Switch focus between left/right panels"},
+		{"b", "Toggle sidebar (source issue panel)"},
 		{"Enter", "Expand/collapse duplicate details"},
 		{"↑/↓ or j/k", "Scroll in focused panel"},
 		{"d", "Mark selected as duplicate (add label)"},
