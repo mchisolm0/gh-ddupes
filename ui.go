@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/cli/go-gh/v2/pkg/repository"
 	"github.com/pkg/browser"
@@ -1068,12 +1069,12 @@ func (m *Model) buildSourceIssueContent(width int) string {
 	}
 	content.WriteString("\n")
 
-	// Full body (word wrapped, no truncation)
+	// Full body (rendered as markdown)
 	content.WriteString(metaStyle.Render("Description:"))
 	content.WriteString("\n")
 	if issue.Body != "" {
-		bodyWrapped := wrapText(issue.Body, width)
-		content.WriteString(bodyPreviewStyle.Render(bodyWrapped))
+		bodyRendered := renderMarkdown(issue.Body, width)
+		content.WriteString(bodyRendered)
 	} else {
 		content.WriteString(metaStyle.Render("(No description)"))
 	}
@@ -1083,8 +1084,8 @@ func (m *Model) buildSourceIssueContent(width int) string {
 		content.WriteString("\n\n")
 		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments (%d):", issue.CommentCount)))
 		content.WriteString("\n")
-		commentsWrapped := wrapText(issue.Comments, width)
-		content.WriteString(bodyPreviewStyle.Render(commentsWrapped))
+		commentsRendered := renderMarkdown(issue.Comments, width)
+		content.WriteString(commentsRendered)
 	}
 
 	return content.String()
@@ -2340,12 +2341,12 @@ func (m *Model) buildExpandedDuplicateContent(width int) string {
 	}
 	content.WriteString("\n")
 
-	// Full body (word wrapped, no truncation)
+	// Full body (rendered as markdown)
 	content.WriteString(metaStyle.Render("Description:"))
 	content.WriteString("\n")
 	if issue.Body != "" {
-		bodyWrapped := wrapText(issue.Body, width-4)
-		content.WriteString(bodyPreviewStyle.Render(bodyWrapped))
+		bodyRendered := renderMarkdown(issue.Body, width-4)
+		content.WriteString(bodyRendered)
 	} else {
 		content.WriteString(metaStyle.Render("(No description)"))
 	}
@@ -2355,8 +2356,8 @@ func (m *Model) buildExpandedDuplicateContent(width int) string {
 		content.WriteString("\n\n")
 		content.WriteString(metaStyle.Render(fmt.Sprintf("Comments (%d):", issue.CommentCount)))
 		content.WriteString("\n")
-		commentsWrapped := wrapText(issue.Comments, width-4)
-		content.WriteString(bodyPreviewStyle.Render(commentsWrapped))
+		commentsRendered := renderMarkdown(issue.Comments, width-4)
+		content.WriteString(commentsRendered)
 	}
 
 	return content.String()
@@ -2395,6 +2396,38 @@ func wrapText(text string, width int) string {
 	}
 
 	return result.String()
+}
+
+// renderMarkdown renders markdown content using glamour with proper word wrapping.
+// Falls back to plain text wrapping if glamour fails.
+func renderMarkdown(content string, width int) string {
+	if content == "" {
+		return ""
+	}
+
+	// Ensure minimum width for glamour
+	if width < 20 {
+		width = 20
+	}
+
+	// Create a new renderer with auto style detection and word wrapping
+	r, err := glamour.NewTermRenderer(
+		glamour.WithAutoStyle(),
+		glamour.WithWordWrap(width),
+	)
+	if err != nil {
+		// Fall back to plain text wrapping
+		return wrapText(content, width)
+	}
+
+	rendered, err := r.Render(content)
+	if err != nil {
+		// Fall back to plain text wrapping
+		return wrapText(content, width)
+	}
+
+	// Trim trailing whitespace that glamour adds
+	return strings.TrimSpace(rendered)
 }
 
 // helpView shows the help screen
