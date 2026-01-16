@@ -1,0 +1,549 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/philippgille/chromem-go"
+)
+
+// Semantic search configuration
+const (
+	// Default Ollama URL
+	DefaultOllamaURL = "http://localhost:11434/api"
+
+	// Embedding models
+	OllamaEmbeddingModel = "nomic-embed-text"
+	OpenAIEmbeddingModel = chromem.EmbeddingModelOpenAI3Small
+
+	// Collection name for issues
+	IssuesCollectionName = "issues"
+
+	// Hybrid search weights
+	KeywordWeight  = 0.4
+	SemanticWeight = 0.6
+)
+
+// EmbeddingProvider represents the type of embedding provider
+type EmbeddingProvider string
+
+const (
+	ProviderNone   EmbeddingProvider = "none"
+	ProviderOllama EmbeddingProvider = "ollama"
+	ProviderOpenAI EmbeddingProvider = "openai"
+)
+
+// SemanticConfig holds configuration for semantic search
+type SemanticConfig struct {
+	Enabled       bool
+	OllamaURL     string
+	OpenAIAPIKey  string
+	ForceProvider string // Force a specific provider: "ollama" or "openai"
+}
+
+// GetSemanticConfig loads semantic search configuration from environment
+func GetSemanticConfig(enabled bool) SemanticConfig {
+	config := SemanticConfig{
+		Enabled:       enabled,
+		OllamaURL:     os.Getenv("GH_DDUPES_OLLAMA_URL"),
+		OpenAIAPIKey:  os.Getenv("OPENAI_API_KEY"),
+		ForceProvider: os.Getenv("GH_DDUPES_EMBEDDING_PROVIDER"),
+	}
+
+	// Also check GH_DDUPES_OPENAI_KEY as alternative
+	if config.OpenAIAPIKey == "" {
+		config.OpenAIAPIKey = os.Getenv("GH_DDUPES_OPENAI_KEY")
+	}
+
+	// Default Ollama URL
+	if config.OllamaURL == "" {
+		config.OllamaURL = DefaultOllamaURL
+	}
+
+	return config
+}
+
+// SemanticIndex manages the vector database for semantic search
+type SemanticIndex struct {
+	db         *chromem.DB
+	collection *chromem.Collection
+	provider   EmbeddingProvider
+	config     SemanticConfig
+	dbPath     string
+	mu         sync.RWMutex
+	isOpen     bool
+}
+
+// NewSemanticIndex creates a new semantic index
+// Returns nil if semantic search is disabled or no provider is available
+func NewSemanticIndex(cacheDir string, config SemanticConfig) (*SemanticIndex, error) {
+	if !config.Enabled {
+		return nil, nil
+	}
+
+	// Detect embedding provider
+	provider, embedFunc := detectEmbeddingProvider(config)
+	if provider == ProviderNone {
+		log.Println("Semantic search enabled but no embedding provider available")
+		log.Println("Install Ollama or set OPENAI_API_KEY environment variable")
+		return nil, fmt.Errorf("no embedding provider available (install Ollama or set OPENAI_API_KEY)")
+	}
+
+	log.Printf("Using embedding provider: %s", provider)
+
+	// Create database path
+	dbPath := filepath.Join(cacheDir, "semantic")
+
+	// Create persistent database
+	db, err := chromem.NewPersistentDB(dbPath, false)
+	if err != nil {
+		return nil, fmt.Errorf("creating semantic database: %w", err)
+	}
+
+	// Get or create collection with embedding function
+	collection, err := db.GetOrCreateCollection(IssuesCollectionName, nil, embedFunc)
+	if err != nil {
+		return nil, fmt.Errorf("creating issues collection: %w", err)
+	}
+
+	log.Printf("Semantic index loaded: collection has %d documents", collection.Count())
+
+	return &SemanticIndex{
+		db:         db,
+		collection: collection,
+		provider:   provider,
+		config:     config,
+		dbPath:     dbPath,
+		isOpen:     true,
+	}, nil
+}
+
+// detectEmbeddingProvider checks available providers and returns the best one
+func detectEmbeddingProvider(config SemanticConfig) (EmbeddingProvider, chromem.EmbeddingFunc) {
+	log.Printf("detectEmbeddingProvider: ForceProvider=%q, HasOpenAIKey=%v, OllamaURL=%s",
+		config.ForceProvider, config.OpenAIAPIKey != "", config.OllamaURL)
+
+	// Check if a specific provider is forced
+	if config.ForceProvider != "" {
+		switch config.ForceProvider {
+		case "openai":
+			if config.OpenAIAPIKey != "" {
+				log.Println("Using OpenAI API for embeddings (forced)")
+				embedFunc := chromem.NewEmbeddingFuncOpenAI(config.OpenAIAPIKey, OpenAIEmbeddingModel)
+				return ProviderOpenAI, embedFunc
+			}
+			log.Println("OpenAI forced but no API key set - failing")
+			return ProviderNone, nil
+		case "ollama":
+			if isOllamaAvailable(config.OllamaURL) {
+				log.Printf("Using Ollama for embeddings (forced) at %s", config.OllamaURL)
+				embedFunc := chromem.NewEmbeddingFuncOllama(OllamaEmbeddingModel, config.OllamaURL)
+				return ProviderOllama, embedFunc
+			}
+			log.Println("Ollama forced but not available - failing")
+			return ProviderNone, nil
+		default:
+			log.Printf("Unknown provider %q, using auto-detection", config.ForceProvider)
+		}
+	}
+
+	// Auto-detect: Try Ollama first (free, local)
+	if isOllamaAvailable(config.OllamaURL) {
+		log.Printf("Ollama detected at %s", config.OllamaURL)
+		embedFunc := chromem.NewEmbeddingFuncOllama(OllamaEmbeddingModel, config.OllamaURL)
+		return ProviderOllama, embedFunc
+	}
+
+	// Try OpenAI (requires API key)
+	if config.OpenAIAPIKey != "" {
+		log.Println("Using OpenAI API for embeddings")
+		embedFunc := chromem.NewEmbeddingFuncOpenAI(config.OpenAIAPIKey, OpenAIEmbeddingModel)
+		return ProviderOpenAI, embedFunc
+	}
+
+	return ProviderNone, nil
+}
+
+// isOllamaAvailable checks if Ollama is running and accessible
+func isOllamaAvailable(baseURL string) bool {
+	// Ollama health check endpoint
+	// The API endpoint is like http://localhost:11434/api but we need to check the root
+	healthURL := baseURL
+	if len(baseURL) > 4 && baseURL[len(baseURL)-4:] == "/api" {
+		healthURL = baseURL[:len(baseURL)-4]
+	}
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(healthURL)
+	if err != nil {
+		log.Printf("Ollama not available: %v", err)
+		return false
+	}
+	defer resp.Body.Close()
+
+	return resp.StatusCode == http.StatusOK
+}
+
+// Provider returns the current embedding provider
+func (si *SemanticIndex) Provider() EmbeddingProvider {
+	return si.provider
+}
+
+// ProviderName returns a human-readable provider name
+func (si *SemanticIndex) ProviderName() string {
+	switch si.provider {
+	case ProviderOllama:
+		return "Ollama"
+	case ProviderOpenAI:
+		return "OpenAI"
+	default:
+		return "None"
+	}
+}
+
+// IndexIssue adds or updates a single issue in the semantic index
+func (si *SemanticIndex) IndexIssue(ctx context.Context, issue GitHubIssue) error {
+	si.mu.Lock()
+	defer si.mu.Unlock()
+
+	if !si.isOpen {
+		return fmt.Errorf("semantic index is not open")
+	}
+
+	// Create document content for embedding
+	// Combine title and body for better semantic understanding
+	content := fmt.Sprintf("%s\n\n%s", issue.Title, issue.Body)
+
+	// Create metadata
+	metadata := map[string]string{
+		"number": fmt.Sprintf("%d", issue.Number),
+		"title":  issue.Title,
+		"state":  issue.State,
+	}
+	if len(issue.Labels) > 0 {
+		metadata["labels"] = joinStrings(issue.Labels, ",")
+	}
+
+	// Create document
+	doc := chromem.Document{
+		ID:       fmt.Sprintf("%d", issue.Number),
+		Content:  content,
+		Metadata: metadata,
+	}
+
+	// Add to collection (upserts if exists)
+	err := si.collection.AddDocument(ctx, doc)
+	if err != nil {
+		return fmt.Errorf("adding document to semantic index: %w", err)
+	}
+
+	return nil
+}
+
+// IndexIssues adds or updates multiple issues in the semantic index
+// Only indexes open issues that don't already exist to reduce embedding costs
+// Returns the number of successfully indexed issues
+func (si *SemanticIndex) IndexIssues(ctx context.Context, issues []GitHubIssue, progressFn func(current, total int)) (int, error) {
+	si.mu.Lock()
+	defer si.mu.Unlock()
+
+	if !si.isOpen {
+		return 0, fmt.Errorf("semantic index is not open")
+	}
+
+	// Filter to only open issues that aren't already indexed
+	var toIndex []GitHubIssue
+	for _, issue := range issues {
+		if issue.State != "open" && issue.State != "OPEN" {
+			continue
+		}
+		// Check if already indexed
+		docID := fmt.Sprintf("%d", issue.Number)
+		if _, err := si.collection.GetByID(ctx, docID); err == nil {
+			// Document already exists, skip
+			continue
+		}
+		toIndex = append(toIndex, issue)
+	}
+
+	if len(toIndex) == 0 {
+		log.Printf("IndexIssues: All %d open issues already indexed", len(issues))
+		if progressFn != nil {
+			progressFn(0, 0)
+		}
+		return 0, nil
+	}
+
+	log.Printf("IndexIssues: %d new issues to index (skipped %d existing)", len(toIndex), len(issues)-len(toIndex))
+
+	// Create documents
+	docs := make([]chromem.Document, 0, len(toIndex))
+	for _, issue := range toIndex {
+		content := fmt.Sprintf("%s\n\n%s", issue.Title, truncateForEmbedding(issue.Body))
+
+		metadata := map[string]string{
+			"number": fmt.Sprintf("%d", issue.Number),
+			"title":  issue.Title,
+			"state":  issue.State,
+		}
+		if len(issue.Labels) > 0 {
+			metadata["labels"] = joinStrings(issue.Labels, ",")
+		}
+
+		docs = append(docs, chromem.Document{
+			ID:       fmt.Sprintf("%d", issue.Number),
+			Content:  content,
+			Metadata: metadata,
+		})
+	}
+
+	// Add documents in batches to allow progress reporting
+	batchSize := 50
+	indexed := 0
+
+	for i := 0; i < len(docs); i += batchSize {
+		end := i + batchSize
+		if end > len(docs) {
+			end = len(docs)
+		}
+
+		batch := docs[i:end]
+		err := si.collection.AddDocuments(ctx, batch, runtime.NumCPU())
+		if err != nil {
+			log.Printf("Error indexing batch %d-%d: %v", i, end, err)
+			// Continue with next batch
+		} else {
+			indexed += len(batch)
+		}
+
+		if progressFn != nil {
+			progressFn(indexed, len(docs))
+		}
+	}
+
+	return indexed, nil
+}
+
+// Query searches for similar issues using semantic similarity
+func (si *SemanticIndex) Query(ctx context.Context, text string, limit int) ([]SemanticResult, error) {
+	si.mu.RLock()
+	defer si.mu.RUnlock()
+
+	if !si.isOpen {
+		return nil, fmt.Errorf("semantic index is not open")
+	}
+
+	// Query the collection
+	results, err := si.collection.Query(ctx, text, limit, nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("semantic query failed: %w", err)
+	}
+
+	// Convert to our result type
+	var semanticResults []SemanticResult
+	for _, r := range results {
+		number := 0
+		if n, ok := r.Metadata["number"]; ok {
+			fmt.Sscanf(n, "%d", &number)
+		}
+
+		semanticResults = append(semanticResults, SemanticResult{
+			IssueNumber: number,
+			Score:       r.Similarity, // chromem-go returns similarity score (0-1)
+			Content:     r.Content,
+		})
+	}
+
+	return semanticResults, nil
+}
+
+// SemanticResult represents a semantic search result
+type SemanticResult struct {
+	IssueNumber int
+	Score       float32 // Similarity score (0-1)
+	Content     string
+}
+
+// DocCount returns the number of documents in the semantic index
+func (si *SemanticIndex) DocCount() int {
+	si.mu.RLock()
+	defer si.mu.RUnlock()
+
+	if !si.isOpen || si.collection == nil {
+		return 0
+	}
+
+	return si.collection.Count()
+}
+
+// Close closes the semantic index
+func (si *SemanticIndex) Close() error {
+	si.mu.Lock()
+	defer si.mu.Unlock()
+
+	si.isOpen = false
+	// chromem-go doesn't have an explicit close method
+	// Data is persisted automatically
+	return nil
+}
+
+// HybridSearchResult combines keyword and semantic search results
+type HybridSearchResult struct {
+	Issue         GitHubIssue
+	KeywordScore  float64
+	SemanticScore float64
+	CombinedScore float64
+	MatchScore    string // Formatted percentage
+}
+
+// HybridSearch combines keyword (Bleve) and semantic (chromem-go) search results
+func HybridSearch(
+	ctx context.Context,
+	source GitHubIssue,
+	keywordResults []DuplicateResult,
+	semanticIndex *SemanticIndex,
+	limit int,
+) ([]DuplicateResult, error) {
+	// If semantic index is not available, return keyword results as-is
+	if semanticIndex == nil {
+		return keywordResults, nil
+	}
+
+	// Get semantic results
+	queryText := source.Title + "\n" + source.Body
+	semanticResults, err := semanticIndex.Query(ctx, queryText, limit*2)
+	if err != nil {
+		log.Printf("Semantic search failed, using keyword only: %v", err)
+		return keywordResults, nil
+	}
+
+	// Build maps for merging
+	keywordScores := make(map[int]float64)
+	keywordIssues := make(map[int]GitHubIssue)
+	var maxKeywordScore float64
+
+	for _, r := range keywordResults {
+		keywordScores[r.Issue.Number] = r.Score
+		keywordIssues[r.Issue.Number] = r.Issue
+		if r.Score > maxKeywordScore {
+			maxKeywordScore = r.Score
+		}
+	}
+
+	semanticScores := make(map[int]float64)
+	for _, r := range semanticResults {
+		semanticScores[r.IssueNumber] = float64(r.Score)
+	}
+
+	// Collect all unique issue numbers
+	allIssues := make(map[int]bool)
+	for num := range keywordScores {
+		allIssues[num] = true
+	}
+	for num := range semanticScores {
+		allIssues[num] = true
+	}
+
+	// Calculate combined scores
+	var hybridResults []HybridSearchResult
+	for issueNum := range allIssues {
+		// Skip the source issue
+		if issueNum == source.Number {
+			continue
+		}
+
+		keywordScore := keywordScores[issueNum]
+		semanticScore := semanticScores[issueNum]
+
+		// Normalize keyword score (0-1)
+		normalizedKeyword := 0.0
+		if maxKeywordScore > 0 {
+			normalizedKeyword = keywordScore / maxKeywordScore
+		}
+
+		// Combined score (semantic is already 0-1)
+		combinedScore := (KeywordWeight * normalizedKeyword) + (SemanticWeight * semanticScore)
+
+		// Get issue data (prefer keyword results as they have full data)
+		issue, ok := keywordIssues[issueNum]
+		if !ok {
+			// Issue only in semantic results - we need to fetch it
+			// For now, create minimal issue
+			issue = GitHubIssue{Number: issueNum}
+		}
+
+		hybridResults = append(hybridResults, HybridSearchResult{
+			Issue:         issue,
+			KeywordScore:  normalizedKeyword,
+			SemanticScore: semanticScore,
+			CombinedScore: combinedScore,
+		})
+	}
+
+	// Sort by combined score (descending)
+	sort.Slice(hybridResults, func(i, j int) bool {
+		return hybridResults[i].CombinedScore > hybridResults[j].CombinedScore
+	})
+
+	// Find max combined score for percentage display
+	maxCombined := 0.0
+	if len(hybridResults) > 0 {
+		maxCombined = hybridResults[0].CombinedScore
+	}
+
+	// Convert to DuplicateResult format
+	var results []DuplicateResult
+	for i, hr := range hybridResults {
+		if i >= limit {
+			break
+		}
+
+		// Calculate percentage relative to top result
+		percentage := 0.0
+		if maxCombined > 0 {
+			percentage = (hr.CombinedScore / maxCombined) * 100
+		}
+
+		results = append(results, DuplicateResult{
+			Issue:      hr.Issue,
+			Score:      hr.CombinedScore,
+			MatchScore: fmt.Sprintf("%.1f%%", percentage),
+		})
+	}
+
+	return results, nil
+}
+
+// truncateForEmbedding truncates text to fit within embedding model token limits.
+// OpenAI text-embedding-3-small has an 8191 token limit.
+// We use a conservative character limit (~4 chars per token average).
+const maxEmbeddingChars = 28000 // ~7000 tokens, leaving room for title
+
+func truncateForEmbedding(text string) string {
+	if len(text) <= maxEmbeddingChars {
+		return text
+	}
+	// Truncate at a word boundary if possible
+	truncated := text[:maxEmbeddingChars]
+	if lastSpace := findLastSpace(truncated); lastSpace > maxEmbeddingChars-500 {
+		truncated = truncated[:lastSpace]
+	}
+	return truncated + "..."
+}
+
+func findLastSpace(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == ' ' || s[i] == '\n' {
+			return i
+		}
+	}
+	return -1
+}
