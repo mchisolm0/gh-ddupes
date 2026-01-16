@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -116,10 +117,11 @@ type Model struct {
 	repo  string
 
 	// Components
-	indexer   *Indexer
-	client    *GitHubClient
-	cache     *CacheManager
-	bgIndexer *BackgroundIndexer
+	indexer       *Indexer
+	client        *GitHubClient
+	cache         *CacheManager
+	bgIndexer     *BackgroundIndexer
+	semanticIndex *SemanticIndex // Optional semantic search index
 
 	// UI state
 	currentScreen  screen
@@ -159,6 +161,13 @@ type Model struct {
 	hasPendingUpdate     bool // New issues available but deferred
 	issueListInitialized bool // Has the issue list been created
 
+	// Semantic search tracking
+	semanticEnabled  bool   // Is semantic search enabled
+	semanticProvider string // "Ollama", "OpenAI", or ""
+	semanticProgress int    // Embedding progress
+	semanticTotal    int    // Total to embed
+	isEmbedding      bool   // Currently embedding issues
+
 	// Key sequence tracking (for gg)
 	lastKey     string
 	lastKeyTime time.Time
@@ -192,6 +201,7 @@ type Model struct {
 	progressChan  chan indexProgressMsg
 	refreshChan   chan refreshProgressMsg
 	rateLimitChan chan rateLimitMsg
+	semanticChan  chan semanticIndexProgressMsg // Semantic embedding progress
 
 	// CLI options
 	options ModelOptions
@@ -199,9 +209,10 @@ type Model struct {
 
 // ModelOptions contains CLI options for model initialization
 type ModelOptions struct {
-	NoCache     bool // Ignore existing cache
-	Refresh     bool // Refresh open issues on startup
-	FullRefresh bool // Full refresh on startup
+	NoCache        bool // Ignore existing cache
+	Refresh        bool // Refresh open issues on startup
+	FullRefresh    bool // Full refresh on startup
+	SemanticSearch bool // Enable semantic search
 }
 
 // NewModel creates a new TUI model with default options
@@ -244,21 +255,39 @@ func NewModelWithOptions(options ModelOptions) (*Model, error) {
 	}
 
 	m := &Model{
-		owner:          repo.Owner,
-		repo:           repo.Name,
-		cache:          cache,
-		client:         client,
-		currentScreen:  loadingScreen,
-		filterMode:     FilterOpen, // Default to showing open issues
-		width:          defaultWidth,
-		height:         defaultHeight,
-		spinner:        spinner.New(spinner.WithSpinner(spinner.Dot)),
-		showHelpScreen: false,
-		help:           help.New(),
-		progressChan:   make(chan indexProgressMsg, 10),
-		refreshChan:    make(chan refreshProgressMsg, 10),
-		rateLimitChan:  make(chan rateLimitMsg, 5),
-		options:        options,
+		owner:           repo.Owner,
+		repo:            repo.Name,
+		cache:           cache,
+		client:          client,
+		currentScreen:   loadingScreen,
+		filterMode:      FilterOpen, // Default to showing open issues
+		width:           defaultWidth,
+		height:          defaultHeight,
+		spinner:         spinner.New(spinner.WithSpinner(spinner.Dot)),
+		showHelpScreen:  false,
+		help:            help.New(),
+		progressChan:    make(chan indexProgressMsg, 10),
+		refreshChan:     make(chan refreshProgressMsg, 10),
+		rateLimitChan:   make(chan rateLimitMsg, 5),
+		semanticChan:    make(chan semanticIndexProgressMsg, 10),
+		options:         options,
+		semanticEnabled: options.SemanticSearch,
+	}
+
+	// Initialize semantic search if enabled
+	if options.SemanticSearch {
+		log.Println("NewModel: Semantic search enabled, initializing...")
+		semanticConfig := GetSemanticConfig(true)
+		semanticIndex, err := NewSemanticIndex(cache.Path(), semanticConfig)
+		if err != nil {
+			log.Printf("NewModel: Warning: could not initialize semantic search: %v", err)
+			m.semanticEnabled = false
+			// Don't fail - continue without semantic search
+		} else if semanticIndex != nil {
+			m.semanticIndex = semanticIndex
+			m.semanticProvider = semanticIndex.ProviderName()
+			log.Printf("NewModel: Semantic search ready with provider: %s", m.semanticProvider)
+		}
 	}
 
 	// Set up rate limit callback to notify UI
@@ -281,6 +310,9 @@ func (m *Model) Close() {
 	}
 	if m.indexer != nil {
 		m.indexer.Close()
+	}
+	if m.semanticIndex != nil {
+		m.semanticIndex.Close()
 	}
 	if m.cache != nil {
 		m.cache.Close()
@@ -798,6 +830,97 @@ func (m *Model) resumeFullIndex() tea.Cmd {
 	}
 }
 
+// startSemanticIndexing starts embedding open issues for semantic search
+func (m *Model) startSemanticIndexing() tea.Cmd {
+	return func() tea.Msg {
+		log.Println("startSemanticIndexing: Starting...")
+
+		if m.semanticIndex == nil {
+			log.Println("startSemanticIndexing: Semantic index is nil, skipping")
+			return nil
+		}
+
+		// Get open issues from cache
+		issues, err := m.cache.GetIssues()
+		if err != nil {
+			log.Printf("startSemanticIndexing: Error getting issues: %v", err)
+			return semanticIndexErrorMsg{Err: err}
+		}
+
+		// Filter to open issues only
+		var openIssues []GitHubIssue
+		for _, issue := range issues {
+			if issue.State == "open" || issue.State == "OPEN" {
+				openIssues = append(openIssues, issue)
+			}
+		}
+
+		if len(openIssues) == 0 {
+			log.Println("startSemanticIndexing: No open issues to index")
+			return semanticIndexReadyMsg{
+				Index:    m.semanticIndex,
+				Provider: m.semanticIndex.Provider(),
+			}
+		}
+
+		log.Printf("startSemanticIndexing: Checking %d open issues against existing embeddings", len(openIssues))
+
+		// Index issues with progress callback (will skip already-indexed ones)
+		ctx := context.Background()
+		semanticChan := m.semanticChan
+
+		// Run indexing in background and report progress
+		go func() {
+			indexed, err := m.semanticIndex.IndexIssues(ctx, openIssues, func(current, total int) {
+				// If total is 0, all issues were already indexed
+				if total == 0 {
+					select {
+					case semanticChan <- semanticIndexProgressMsg{
+						Current: m.semanticIndex.DocCount(),
+						Total:   m.semanticIndex.DocCount(),
+						Done:    true,
+					}:
+					default:
+					}
+					return
+				}
+				// Send progress message
+				select {
+				case semanticChan <- semanticIndexProgressMsg{
+					Current: current,
+					Total:   total,
+					Done:    false,
+				}:
+				default:
+					// Channel full, skip
+				}
+			})
+
+			if err != nil {
+				log.Printf("startSemanticIndexing: Error indexing: %v", err)
+			}
+
+			log.Printf("startSemanticIndexing: Indexed %d new issues", indexed)
+			// Send completion via semantic channel
+			select {
+			case semanticChan <- semanticIndexProgressMsg{
+				Current: m.semanticIndex.DocCount(),
+				Total:   m.semanticIndex.DocCount(),
+				Done:    true,
+			}:
+			default:
+			}
+		}()
+
+		// Return progress message to set isEmbedding flag
+		return semanticIndexProgressMsg{
+			Current: 0,
+			Total:   len(openIssues),
+			Done:    false,
+		}
+	}
+}
+
 // createIssueList creates a new issue list
 func (m *Model) createIssueList(issues []GitHubIssue) list.Model {
 	items := make([]list.Item, len(issues))
@@ -1104,6 +1227,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// No rate limit message
 		}
 
+		// Check semantic indexing channel
+		select {
+		case sMsg := <-m.semanticChan:
+			log.Printf("Semantic progress: %d/%d, done=%v", sMsg.Current, sMsg.Total, sMsg.Done)
+			m.semanticProgress = sMsg.Current
+			m.semanticTotal = sMsg.Total
+			m.isEmbedding = !sMsg.Done
+
+			if sMsg.Done {
+				m.isEmbedding = false
+				m.setSuccessMessage(fmt.Sprintf("Semantic search ready (%d embeddings)", sMsg.Current))
+				log.Printf("Semantic indexing complete: %d embeddings", sMsg.Current)
+			}
+		default:
+			// No semantic message ready
+		}
+
 		return m, tea.Batch(cmds...)
 
 	case tea.WindowSizeMsg:
@@ -1134,9 +1274,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshIssueListForced()
 		log.Println("Update: Indexer set, processing follow-up message")
 
+		// Start semantic indexing if enabled and we have open issues
+		var semanticCmd tea.Cmd
+		if m.semanticIndex != nil && m.openCount > 0 {
+			log.Printf("Update: Starting semantic indexing of %d open issues", m.openCount)
+			semanticCmd = m.startSemanticIndexing()
+		}
+
 		// Process the follow-up message
 		if msg.nextMsg != nil {
-			return m.Update(msg.nextMsg)
+			_, cmd := m.Update(msg.nextMsg)
+			if semanticCmd != nil {
+				return m, tea.Batch(cmd, semanticCmd)
+			}
+			return m, cmd
+		}
+		if semanticCmd != nil {
+			return m, semanticCmd
 		}
 		return m, nil
 
@@ -1197,6 +1351,31 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case statusMessageMsg:
 		m.setStatusMessage(msg.Message)
+		return m, nil
+
+	case semanticIndexProgressMsg:
+		log.Printf("Update: Semantic index progress %d/%d", msg.Current, msg.Total)
+		m.semanticProgress = msg.Current
+		m.semanticTotal = msg.Total
+		m.isEmbedding = !msg.Done
+		if msg.Done {
+			m.setSuccessMessage(fmt.Sprintf("Semantic search ready (%d embeddings)", msg.Current))
+		}
+		return m, nil
+
+	case semanticIndexReadyMsg:
+		log.Printf("Update: Semantic index ready with provider %s", msg.Provider)
+		m.semanticIndex = msg.Index
+		m.semanticProvider = msg.Index.ProviderName()
+		m.isEmbedding = false
+		m.setSuccessMessage(fmt.Sprintf("Semantic search ready (%s)", m.semanticProvider))
+		return m, nil
+
+	case semanticIndexErrorMsg:
+		log.Printf("Update: Semantic index error: %v", msg.Err)
+		m.semanticEnabled = false
+		m.isEmbedding = false
+		m.setWarningMessage(fmt.Sprintf("Semantic search unavailable: %v", msg.Err))
 		return m, nil
 	}
 
@@ -1625,12 +1804,25 @@ func (m *Model) findDuplicates(issue GitHubIssue) tea.Cmd {
 			return fmt.Errorf("indexer not initialized")
 		}
 
-		duplicates, err := m.indexer.FindDuplicates(issue, 20)
+		// Get keyword-based results from Bleve
+		keywordResults, err := m.indexer.FindDuplicates(issue, 20)
 		if err != nil {
 			return fmt.Errorf("finding duplicates: %w", err)
 		}
 
-		return duplicatesMsg{duplicates: duplicates}
+		// If semantic search is enabled and available, do hybrid search
+		if m.semanticIndex != nil {
+			ctx := context.Background()
+			hybridResults, err := HybridSearch(ctx, issue, keywordResults, m.semanticIndex, 20)
+			if err != nil {
+				log.Printf("Hybrid search failed, using keyword only: %v", err)
+				// Fall back to keyword results
+				return duplicatesMsg{duplicates: keywordResults}
+			}
+			return duplicatesMsg{duplicates: hybridResults}
+		}
+
+		return duplicatesMsg{duplicates: keywordResults}
 	}
 }
 
@@ -2214,6 +2406,22 @@ func (m *Model) statusBar() string {
 		} else {
 			parts = append(parts, fmt.Sprintf("%s Refreshing...",
 				m.spinner.View()))
+		}
+	}
+
+	// Show semantic search status
+	if m.semanticEnabled && m.semanticProvider != "" {
+		if m.isEmbedding {
+			if m.semanticTotal > 0 {
+				parts = append(parts, fmt.Sprintf("%s Embedding: %d/%d",
+					m.spinner.View(), m.semanticProgress, m.semanticTotal))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s Embedding...", m.spinner.View()))
+			}
+		} else {
+			// Show provider name when ready
+			semanticStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#88FF88"))
+			parts = append(parts, semanticStyle.Render(fmt.Sprintf("⚡%s", m.semanticProvider)))
 		}
 	}
 
