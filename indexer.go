@@ -842,6 +842,9 @@ func (bi *BackgroundIndexer) runFullIndexFromCursor(progressChan chan<- indexPro
 		bi.progress.NewIssues = newCount
 		bi.progress.UpdatedIssues = updatedCount
 		bi.progress.LastUpdate = time.Now()
+		// Capture values while holding lock to avoid data race
+		currentIndexed := bi.progress.Indexed
+		currentTotal := bi.progress.Total
 		bi.progress.mu.Unlock()
 
 		// Get next cursor before sending progress
@@ -853,14 +856,14 @@ func (bi *BackgroundIndexer) runFullIndexFromCursor(progressChan chan<- indexPro
 		if metadata == nil {
 			metadata = &CacheMetadata{}
 		}
-		metadata.IndexedIssues = bi.progress.Indexed
+		metadata.IndexedIssues = currentIndexed
 		metadata.LastCursor = nextCursor // Save cursor for potential resume
 		bi.cache.SaveMetadata(metadata)
 
 		// Send progress update
 		progressChan <- indexProgressMsg{
-			Indexed: bi.progress.Indexed,
-			Total:   bi.progress.Total,
+			Indexed: currentIndexed,
+			Total:   currentTotal,
 			Done:    !hasMore,
 		}
 
@@ -869,7 +872,7 @@ func (bi *BackgroundIndexer) runFullIndexFromCursor(progressChan chan<- indexPro
 			// Update cache metadata - mark as complete
 			metadata.LastFullRefresh = time.Now()
 			metadata.LastOpenRefresh = time.Now()
-			metadata.TotalIssues = bi.progress.Indexed
+			metadata.TotalIssues = currentIndexed
 			metadata.IsComplete = true // Mark indexing as complete
 			metadata.LastCursor = ""   // Clear cursor since we're done
 			bi.cache.SaveMetadata(metadata)
@@ -878,7 +881,7 @@ func (bi *BackgroundIndexer) runFullIndexFromCursor(progressChan chan<- indexPro
 			bi.progress.IsComplete = true
 			bi.progress.mu.Unlock()
 
-			log.Printf("Full indexing complete: %d issues", bi.progress.Indexed)
+			log.Printf("Full indexing complete: %d issues", currentIndexed)
 			return
 		}
 
@@ -976,9 +979,10 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 			// This case should ideally not be hit if totalToRefresh > 0, but as a safeguard:
 			bi.progress.mu.Lock()
 			bi.progress.IsComplete = true
+			indexed := bi.progress.Indexed
 			bi.progress.mu.Unlock()
 			progressChan <- refreshProgressMsg{
-				Progress:      bi.progress.Indexed,
+				Progress:      indexed,
 				Total:         totalToRefresh,
 				NewIssues:     len(newIssues),
 				UpdatedIssues: len(updatedIssues),
@@ -1025,11 +1029,12 @@ func (bi *BackgroundIndexer) runRefresh(progressChan chan<- refreshProgressMsg, 
 		bi.progress.NewIssues = len(newIssues)
 		bi.progress.UpdatedIssues = len(updatedIssues)
 		bi.progress.LastUpdate = time.Now()
+		currentIndexed := bi.progress.Indexed
 		bi.progress.mu.Unlock()
 
 		// Send progress update
 		progressChan <- refreshProgressMsg{
-			Progress:      bi.progress.Indexed,
+			Progress:      currentIndexed,
 			Total:         totalToRefresh,
 			NewIssues:     len(newIssues),
 			UpdatedIssues: len(updatedIssues),
