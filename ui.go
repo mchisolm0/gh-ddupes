@@ -112,6 +112,69 @@ var (
 			Bold(true)
 )
 
+// renderLabel renders a label with its GitHub color as background
+// and automatically selects a contrasting text color (black or white)
+func renderLabel(label Label) string {
+	if label.Color == "" {
+		// Fallback to default label style if no color
+		return labelStyle.Render(label.Name)
+	}
+
+	// Parse the hex color (without #)
+	bg := lipgloss.Color("#" + label.Color)
+
+	// Calculate relative luminance to determine text color
+	// Using the formula from WCAG 2.0
+	fg := getContrastColor(label.Color)
+
+	style := lipgloss.NewStyle().
+		Background(bg).
+		Foreground(fg).
+		Padding(0, 1)
+
+	return style.Render(label.Name)
+}
+
+// getContrastColor returns white or black based on the background color luminance
+func getContrastColor(hexColor string) lipgloss.Color {
+	// Parse hex color (format: "d73a4a" without #)
+	if len(hexColor) != 6 {
+		return lipgloss.Color("#000000") // Default to black
+	}
+
+	// Parse RGB components
+	r := hexToInt(hexColor[0:2])
+	g := hexToInt(hexColor[2:4])
+	b := hexToInt(hexColor[4:6])
+
+	// Calculate relative luminance using sRGB
+	// https://www.w3.org/TR/WCAG20/#relativeluminancedef
+	luminance := (0.299*float64(r) + 0.587*float64(g) + 0.114*float64(b)) / 255.0
+
+	// Use white text for dark backgrounds, black for light
+	if luminance > 0.5 {
+		return lipgloss.Color("#000000")
+	}
+	return lipgloss.Color("#ffffff")
+}
+
+// hexToInt converts a 2-character hex string to an integer
+func hexToInt(hex string) int {
+	var result int
+	for _, c := range hex {
+		result *= 16
+		switch {
+		case c >= '0' && c <= '9':
+			result += int(c - '0')
+		case c >= 'a' && c <= 'f':
+			result += int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			result += int(c-'A') + 10
+		}
+	}
+	return result
+}
+
 // progressTickMsg is sent periodically to check for background progress
 type progressTickMsg struct{}
 
@@ -1057,7 +1120,7 @@ func (m *Model) buildSourceIssueContent(width int) string {
 			if i > 0 {
 				content.WriteString(" ")
 			}
-			content.WriteString(labelStyle.Render(label))
+			content.WriteString(renderLabel(label))
 		}
 		content.WriteString("\n\n")
 	}
@@ -2239,7 +2302,7 @@ func (m *Model) renderDuplicatesPanel(width int) string {
 					content.WriteString(metaStyle.Render(fmt.Sprintf("+%d", len(dup.Issue.Labels)-3)))
 					break
 				}
-				content.WriteString(labelStyle.Render(label))
+				content.WriteString(renderLabel(label))
 				content.WriteString(" ")
 			}
 			content.WriteString("\n")
@@ -2348,7 +2411,7 @@ func (m *Model) buildExpandedDuplicateContent(width int) string {
 			if i > 0 {
 				content.WriteString(" ")
 			}
-			content.WriteString(labelStyle.Render(label))
+			content.WriteString(renderLabel(label))
 		}
 		content.WriteString("\n\n")
 	}

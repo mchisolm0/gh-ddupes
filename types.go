@@ -9,18 +9,33 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
+// Label represents a GitHub label with name and color
+type Label struct {
+	Name  string `json:"name"`
+	Color string `json:"color"` // Hex color without # prefix (e.g., "d73a4a")
+}
+
 // GitHubIssue represents a document in our index and cache
 type GitHubIssue struct {
 	Number       int       `json:"number"`
 	Title        string    `json:"title"`
 	Body         string    `json:"body"`
-	Labels       []string  `json:"labels"`
+	Labels       []Label   `json:"labels"`
 	State        string    `json:"state"`         // "open" or "closed"
 	Comments     string    `json:"comments"`      // Concatenated comment bodies
 	Author       string    `json:"author"`        // Issue author username
 	CreatedAt    time.Time `json:"created_at"`    // Issue creation time
 	UpdatedAt    time.Time `json:"updated_at"`    // Last update time
 	CommentCount int       `json:"comment_count"` // Number of comments
+}
+
+// LabelNames returns just the label names (for indexing and searching)
+func (g *GitHubIssue) LabelNames() []string {
+	names := make([]string, len(g.Labels))
+	for i, label := range g.Labels {
+		names[i] = label.Name
+	}
+	return names
 }
 
 // DuplicateResult wraps a potential duplicate with similarity info
@@ -211,7 +226,7 @@ func (i IssueItem) IsOpen() bool {
 func (i IssueItem) Title() string {
 	labels := ""
 	if len(i.issue.Labels) > 0 {
-		labels = fmt.Sprintf(" [%s]", joinStrings(i.issue.Labels, ", "))
+		labels = fmt.Sprintf(" [%s]", joinStrings(i.issue.LabelNames(), ", "))
 	}
 	return fmt.Sprintf("%s #%d - %s%s", i.StatusIcon(), i.issue.Number, i.issue.Title, labels)
 }
@@ -243,7 +258,7 @@ func (d DuplicateItem) Title() string {
 func (d DuplicateItem) Description() string {
 	labels := ""
 	if len(d.result.Issue.Labels) > 0 {
-		labels = fmt.Sprintf("Labels: %s | ", joinStrings(d.result.Issue.Labels, ", "))
+		labels = fmt.Sprintf("Labels: %s | ", joinStrings(d.result.Issue.LabelNames(), ", "))
 	}
 	preview := d.result.Issue.Body
 	if len(preview) > 100 {

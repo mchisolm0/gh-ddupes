@@ -306,10 +306,13 @@ func (c *GitHubClient) GetIssueCount(owner, repo string) (int, error) {
 
 // ConvertToGitHubIssue converts a GraphQL issue to our internal format
 func ConvertToGitHubIssue(gqlIssue GQLIssue) GitHubIssue {
-	// Extract label names
-	labels := make([]string, len(gqlIssue.Labels.Nodes))
+	// Extract labels with colors
+	labels := make([]Label, len(gqlIssue.Labels.Nodes))
 	for i, label := range gqlIssue.Labels.Nodes {
-		labels[i] = label.Name
+		labels[i] = Label{
+			Name:  label.Name,
+			Color: label.Color,
+		}
 	}
 
 	// Combine comments into a single string

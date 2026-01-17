@@ -16,7 +16,7 @@ const CacheDir = "gh-ddupes"
 
 // CacheVersion is used to invalidate cache when the schema changes
 // Increment this when the cache schema changes to force a rebuild
-const CacheVersion = 2
+const CacheVersion = 3
 
 // Bucket names
 var (
@@ -44,12 +44,12 @@ type CacheMetadata struct {
 
 // CachedIssue represents a cached GitHub issue (kept for compatibility during transition)
 type CachedIssue struct {
-	Number   int      `json:"number"`
-	Title    string   `json:"title"`
-	Body     string   `json:"body"`
-	Labels   []string `json:"labels"`
-	State    string   `json:"state"`
-	Comments string   `json:"comments"`
+	Number   int     `json:"number"`
+	Title    string  `json:"title"`
+	Body     string  `json:"body"`
+	Labels   []Label `json:"labels"`
+	State    string  `json:"state"`
+	Comments string  `json:"comments"`
 }
 
 // CacheData represents the full cached data for a repo (kept for compatibility)

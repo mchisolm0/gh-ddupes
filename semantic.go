@@ -229,7 +229,7 @@ func (si *SemanticIndex) IndexIssue(ctx context.Context, issue GitHubIssue) erro
 		"state":  issue.State,
 	}
 	if len(issue.Labels) > 0 {
-		metadata["labels"] = joinStrings(issue.Labels, ",")
+		metadata["labels"] = joinStrings(issue.LabelNames(), ",")
 	}
 
 	// Create document
@@ -295,7 +295,7 @@ func (si *SemanticIndex) IndexIssues(ctx context.Context, issues []GitHubIssue, 
 			"state":  issue.State,
 		}
 		if len(issue.Labels) > 0 {
-			metadata["labels"] = joinStrings(issue.Labels, ",")
+			metadata["labels"] = joinStrings(issue.LabelNames(), ",")
 		}
 
 		docs = append(docs, chromem.Document{

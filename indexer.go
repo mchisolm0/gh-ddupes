@@ -358,7 +358,7 @@ func (i *Indexer) FindDuplicates(source GitHubIssue, limit int) ([]DuplicateResu
 
 	// Label query (medium-high weight)
 	if len(source.Labels) > 0 {
-		labelQuery := bleve.NewMatchQuery(strings.Join(source.Labels, " "))
+		labelQuery := bleve.NewMatchQuery(strings.Join(source.LabelNames(), " "))
 		labelQuery.SetField("labels")
 		labelQuery.SetBoost(1.5)
 		queries = append(queries, labelQuery)
@@ -424,11 +424,11 @@ func (i *Indexer) FindDuplicates(source GitHubIssue, limit int) ([]DuplicateResu
 			State:  state,
 		}
 
-		// Reconstruct labels
+		// Reconstruct labels (note: colors not available from Bleve index)
 		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
 			for _, l := range labels {
 				if labelStr, ok := l.(string); ok {
-					issue.Labels = append(issue.Labels, labelStr)
+					issue.Labels = append(issue.Labels, Label{Name: labelStr})
 				}
 			}
 		}
@@ -437,7 +437,7 @@ func (i *Indexer) FindDuplicates(source GitHubIssue, limit int) ([]DuplicateResu
 		textScore := hit.Score
 
 		// Label matching score (hierarchical support)
-		labelScore := labelMatchScore(source.Labels, issue.Labels)
+		labelScore := labelMatchScore(source.LabelNames(), issue.LabelNames())
 
 		// State bonus: closed issues get boost (likely canonical/resolved references)
 		stateBonus := 0.0
@@ -553,7 +553,7 @@ func (i *Indexer) SearchAll(limit int) ([]GitHubIssue, error) {
 		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
 			for _, l := range labels {
 				if labelStr, ok := l.(string); ok {
-					issue.Labels = append(issue.Labels, labelStr)
+					issue.Labels = append(issue.Labels, Label{Name: labelStr})
 				}
 			}
 		}
@@ -619,7 +619,7 @@ func (i *Indexer) SearchOpenIssues(limit int) ([]GitHubIssue, error) {
 		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
 			for _, l := range labels {
 				if labelStr, ok := l.(string); ok {
-					issue.Labels = append(issue.Labels, labelStr)
+					issue.Labels = append(issue.Labels, Label{Name: labelStr})
 				}
 			}
 		}
