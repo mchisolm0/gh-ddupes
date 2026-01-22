@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +22,7 @@ const (
 	DefaultOllamaURL = "http://localhost:11434/api"
 
 	// Embedding models
-	OllamaEmbeddingModel = "nomic-embed-text"
+	OllamaEmbeddingModel = "qwen3-embedding:0.6b"
 	OpenAIEmbeddingModel = chromem.EmbeddingModelOpenAI3Small
 
 	// Collection name for issues
@@ -46,7 +47,8 @@ type SemanticConfig struct {
 	Enabled       bool
 	OllamaURL     string
 	OpenAIAPIKey  string
-	ForceProvider string // Force a specific provider: "ollama" or "openai"
+	ForceProvider string
+	OllamaModel   string
 }
 
 // GetSemanticConfig loads semantic search configuration from environment
@@ -56,6 +58,7 @@ func GetSemanticConfig(enabled bool) SemanticConfig {
 		OllamaURL:     os.Getenv("GH_DDUPES_OLLAMA_URL"),
 		OpenAIAPIKey:  os.Getenv("OPENAI_API_KEY"),
 		ForceProvider: os.Getenv("GH_DDUPES_EMBEDDING_PROVIDER"),
+		OllamaModel:   os.Getenv("GH_DDUPES_OLLAMA_MODEL"),
 	}
 
 	// Also check GH_DDUPES_OPENAI_KEY as alternative
@@ -78,6 +81,7 @@ type SemanticIndex struct {
 	provider   EmbeddingProvider
 	config     SemanticConfig
 	dbPath     string
+	modelName  string
 	mu         sync.RWMutex
 	isOpen     bool
 }
@@ -116,20 +120,31 @@ func NewSemanticIndex(cacheDir string, config SemanticConfig) (*SemanticIndex, e
 
 	log.Printf("Semantic index loaded: collection has %d documents", collection.Count())
 
+	modelName := config.OllamaModel
+	if modelName == "" {
+		modelName = OllamaEmbeddingModel
+	}
+
 	return &SemanticIndex{
 		db:         db,
 		collection: collection,
 		provider:   provider,
 		config:     config,
 		dbPath:     dbPath,
+		modelName:  modelName,
 		isOpen:     true,
 	}, nil
 }
 
 // detectEmbeddingProvider checks available providers and returns the best one
 func detectEmbeddingProvider(config SemanticConfig) (EmbeddingProvider, chromem.EmbeddingFunc) {
-	log.Printf("detectEmbeddingProvider: ForceProvider=%q, HasOpenAIKey=%v, OllamaURL=%s",
-		config.ForceProvider, config.OpenAIAPIKey != "", config.OllamaURL)
+	log.Printf("detectEmbeddingProvider: ForceProvider=%q, HasOpenAIKey=%v, OllamaURL=%s, OllamaModel=%q",
+		config.ForceProvider, config.OpenAIAPIKey != "", config.OllamaURL, config.OllamaModel)
+
+	modelName := config.OllamaModel
+	if modelName == "" {
+		modelName = OllamaEmbeddingModel
+	}
 
 	// Check if a specific provider is forced
 	if config.ForceProvider != "" {
@@ -144,8 +159,8 @@ func detectEmbeddingProvider(config SemanticConfig) (EmbeddingProvider, chromem.
 			return ProviderNone, nil
 		case "ollama":
 			if isOllamaAvailable(config.OllamaURL) {
-				log.Printf("Using Ollama for embeddings (forced) at %s", config.OllamaURL)
-				embedFunc := chromem.NewEmbeddingFuncOllama(OllamaEmbeddingModel, config.OllamaURL)
+				log.Printf("Using Ollama for embeddings (forced) at %s with model %s", config.OllamaURL, modelName)
+				embedFunc := chromem.NewEmbeddingFuncOllama(modelName, config.OllamaURL)
 				return ProviderOllama, embedFunc
 			}
 			log.Println("Ollama forced but not available - failing")
@@ -157,8 +172,8 @@ func detectEmbeddingProvider(config SemanticConfig) (EmbeddingProvider, chromem.
 
 	// Auto-detect: Try Ollama first (free, local)
 	if isOllamaAvailable(config.OllamaURL) {
-		log.Printf("Ollama detected at %s", config.OllamaURL)
-		embedFunc := chromem.NewEmbeddingFuncOllama(OllamaEmbeddingModel, config.OllamaURL)
+		log.Printf("Ollama detected at %s using model %s", config.OllamaURL, modelName)
+		embedFunc := chromem.NewEmbeddingFuncOllama(modelName, config.OllamaURL)
 		return ProviderOllama, embedFunc
 	}
 
@@ -209,6 +224,11 @@ func (si *SemanticIndex) ProviderName() string {
 	}
 }
 
+// ModelName returns the current embedding model name
+func (si *SemanticIndex) ModelName() string {
+	return si.modelName
+}
+
 // IndexIssue adds or updates a single issue in the semantic index
 func (si *SemanticIndex) IndexIssue(ctx context.Context, issue GitHubIssue) error {
 	si.mu.Lock()
@@ -220,7 +240,7 @@ func (si *SemanticIndex) IndexIssue(ctx context.Context, issue GitHubIssue) erro
 
 	// Create document content for embedding
 	// Combine title and body for better semantic understanding
-	content := fmt.Sprintf("%s\n\n%s", issue.Title, issue.Body)
+	content := fmt.Sprintf("%s\n\n%s", issue.Title, truncateForEmbedding(issue.Body, si.modelName))
 
 	// Create metadata
 	metadata := map[string]string{
@@ -287,7 +307,7 @@ func (si *SemanticIndex) IndexIssues(ctx context.Context, issues []GitHubIssue, 
 	// Create documents
 	docs := make([]chromem.Document, 0, len(toIndex))
 	for _, issue := range toIndex {
-		content := fmt.Sprintf("%s\n\n%s", issue.Title, truncateForEmbedding(issue.Body))
+		content := fmt.Sprintf("%s\n\n%s", issue.Title, truncateForEmbedding(issue.Body, si.modelName))
 
 		metadata := map[string]string{
 			"number": fmt.Sprintf("%d", issue.Number),
@@ -523,17 +543,28 @@ func HybridSearch(
 }
 
 // truncateForEmbedding truncates text to fit within embedding model token limits.
-// OpenAI text-embedding-3-small has an 8191 token limit.
-// We use a conservative character limit (~4 chars per token average).
-const maxEmbeddingChars = 28000 // ~7000 tokens, leaving room for title
+// Different models have different context windows, so we use model-aware limits.
+const defaultMaxEmbeddingChars = 1800
 
-func truncateForEmbedding(text string) string {
-	if len(text) <= maxEmbeddingChars {
+func maxCharsForModel(modelName string) int {
+	switch {
+	case strings.Contains(modelName, "qwen3-embedding"):
+		return 100000
+	case strings.Contains(modelName, "nomic-embed-text"):
+		return 28000
+	default:
+		return defaultMaxEmbeddingChars
+	}
+}
+
+func truncateForEmbedding(text string, modelName string) string {
+	maxChars := maxCharsForModel(modelName)
+	if len(text) <= maxChars {
 		return text
 	}
 	// Truncate at a word boundary if possible
-	truncated := text[:maxEmbeddingChars]
-	if lastSpace := findLastSpace(truncated); lastSpace > maxEmbeddingChars-500 {
+	truncated := text[:maxChars]
+	if lastSpace := findLastSpace(truncated); lastSpace > maxChars-500 {
 		truncated = truncated[:lastSpace]
 	}
 	return truncated + "..."
