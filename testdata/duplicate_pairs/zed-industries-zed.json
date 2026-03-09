@@ -1,0 +1,38 @@
+[
+  {
+    "canonical": {
+      "number": 44184,
+      "title": "Zed duplicate benchmark canonical issue",
+      "body": "Canonical issue used for duplicate-detection regression fixtures."
+    },
+    "duplicate": {
+      "number": 45729,
+      "title": "Zed duplicate benchmark duplicate A",
+      "body": "Duplicate fixture that references the canonical issue."
+    }
+  },
+  {
+    "canonical": {
+      "number": 44184,
+      "title": "Zed duplicate benchmark canonical issue",
+      "body": "Canonical issue used for duplicate-detection regression fixtures."
+    },
+    "duplicate": {
+      "number": 46944,
+      "title": "Zed duplicate benchmark duplicate B",
+      "body": "Another duplicate fixture that references the same canonical issue."
+    }
+  },
+  {
+    "canonical": {
+      "number": 43407,
+      "title": "Zed duplicate benchmark canonical issue 2",
+      "body": "Second canonical issue fixture for regression coverage."
+    },
+    "duplicate": {
+      "number": 46855,
+      "title": "Zed duplicate benchmark duplicate C",
+      "body": "Duplicate fixture linked to the second canonical issue."
+    }
+  }
+]
