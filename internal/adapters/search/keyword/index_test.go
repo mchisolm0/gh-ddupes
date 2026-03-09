@@ -1,7 +1,12 @@
 package keyword
 
 import (
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/mchisolm0/gh-ddupes/internal/domain"
 )
 
 func TestPreprocessText(t *testing.T) {
@@ -390,4 +395,159 @@ func TestStateBonus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFindDuplicatesReturnsErrorWithoutSearchableContent(t *testing.T) {
+	index := newTestIndexer(t)
+
+	source := domain.Issue{
+		Number: 1,
+		Title:  "`fmt.Println()`",
+		Body:   "https://example.com",
+	}
+
+	_, err := index.FindDuplicates(source, 5)
+	if err == nil {
+		t.Fatal("expected FindDuplicates to fail for issue with no searchable content")
+	}
+	if err.Error() != "no searchable content in source issue" {
+		t.Fatalf("FindDuplicates() error = %q, want %q", err.Error(), "no searchable content in source issue")
+	}
+}
+
+func TestFindDuplicatesExcludesSourceAndRespectsLimit(t *testing.T) {
+	source := testIssue(1, "workspace reload duplicates file tree", "workspace reload duplicates file tree", "open")
+	index := newTestIndexer(t,
+		source,
+		testIssue(2, "workspace reload duplicates file tree in sidebar", "workspace reload duplicates file tree in sidebar", "open"),
+		testIssue(3, "workspace reload duplicates file tree in editor", "workspace reload duplicates file tree in editor", "open"),
+		testIssue(4, "workspace reload duplicates file tree in search", "workspace reload duplicates file tree in search", "open"),
+	)
+
+	results, err := index.FindDuplicates(source, 2)
+	if err != nil {
+		t.Fatalf("FindDuplicates() error = %v", err)
+	}
+
+	if len(results) != 2 {
+		t.Fatalf("FindDuplicates() returned %d results, want %d", len(results), 2)
+	}
+
+	for _, result := range results {
+		if result.Issue.Number == source.Number {
+			t.Fatalf("source issue #%d should not appear in duplicate results", source.Number)
+		}
+	}
+}
+
+func TestFindDuplicatesPrefersClosedIssueOnEquivalentText(t *testing.T) {
+	source := testIssue(1, "agent terminal resize loses output", "agent terminal resize loses output", "open")
+	closedMatch := testIssue(2, "agent terminal resize loses output", "agent terminal resize loses output", "closed")
+	openMatch := testIssue(3, "agent terminal resize loses output", "agent terminal resize loses output", "open")
+	index := newTestIndexer(t, source, closedMatch, openMatch)
+
+	results, err := index.FindDuplicates(source, 2)
+	if err != nil {
+		t.Fatalf("FindDuplicates() error = %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("FindDuplicates() returned %d results, want %d", len(results), 2)
+	}
+	if results[0].Issue.Number != closedMatch.Number {
+		t.Fatalf("top result issue #%d, want closed issue #%d", results[0].Issue.Number, closedMatch.Number)
+	}
+}
+
+func TestFindDuplicatesPrefersLabelMatchOnSimilarText(t *testing.T) {
+	source := testIssue(1, "assistant output panel flickers", "assistant output panel flickers", "open", "area:tui")
+	labelMatch := testIssue(2, "assistant output panel flickers", "assistant output panel flickers", "open", "area:tui")
+	nonMatch := testIssue(3, "assistant output panel flickers", "assistant output panel flickers", "open", "platform:macos")
+	index := newTestIndexer(t, source, labelMatch, nonMatch)
+
+	results, err := index.FindDuplicates(source, 2)
+	if err != nil {
+		t.Fatalf("FindDuplicates() error = %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("FindDuplicates() returned %d results, want %d", len(results), 2)
+	}
+	if results[0].Issue.Number != labelMatch.Number {
+		t.Fatalf("top result issue #%d, want label-matching issue #%d", results[0].Issue.Number, labelMatch.Number)
+	}
+}
+
+func TestFindDuplicatesNormalizesScoresMonotonically(t *testing.T) {
+	source := testIssue(1, "assistant output panel flickers", "assistant output panel flickers", "open", "area:tui")
+	labelMatch := testIssue(2, "assistant output panel flickers", "assistant output panel flickers", "closed", "area:tui")
+	nonMatch := testIssue(3, "assistant output panel flickers", "assistant output panel flickers", "open", "platform:macos")
+	index := newTestIndexer(t, source, labelMatch, nonMatch)
+
+	results, err := index.FindDuplicates(source, 2)
+	if err != nil {
+		t.Fatalf("FindDuplicates() error = %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("FindDuplicates() returned %d results, want %d", len(results), 2)
+	}
+
+	firstMatchScore := parsePercent(t, results[0].MatchScore)
+	secondMatchScore := parsePercent(t, results[1].MatchScore)
+
+	if results[0].Score < results[1].Score {
+		t.Fatalf("expected descending scores, got %f then %f", results[0].Score, results[1].Score)
+	}
+	if firstMatchScore < secondMatchScore {
+		t.Fatalf("expected descending normalized match scores, got %f then %f", firstMatchScore, secondMatchScore)
+	}
+	if firstMatchScore != 100.0 {
+		t.Fatalf("top normalized match score = %f, want %f", firstMatchScore, 100.0)
+	}
+}
+
+func newTestIndexer(t *testing.T, issues ...domain.Issue) *Indexer {
+	t.Helper()
+
+	index, err := NewIndex("acme", "widgets", filepath.Join(t.TempDir(), "index.bleve"))
+	if err != nil {
+		t.Fatalf("failed to create test index: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := index.Close(); closeErr != nil {
+			t.Fatalf("failed to close test index: %v", closeErr)
+		}
+	})
+
+	if len(issues) == 0 {
+		return index
+	}
+
+	if err := index.Index(issues); err != nil {
+		t.Fatalf("failed to index test issues: %v", err)
+	}
+
+	return index
+}
+
+func testIssue(number int, title, body, state string, labels ...string) domain.Issue {
+	issue := domain.Issue{
+		Number: number,
+		Title:  title,
+		Body:   body,
+		State:  state,
+	}
+	for _, label := range labels {
+		issue.Labels = append(issue.Labels, domain.Label{Name: label})
+	}
+	return issue
+}
+
+func parsePercent(t *testing.T, value string) float64 {
+	t.Helper()
+
+	trimmed := strings.TrimSuffix(value, "%")
+	parsed, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil {
+		t.Fatalf("failed to parse match score %q: %v", value, err)
+	}
+	return parsed
 }

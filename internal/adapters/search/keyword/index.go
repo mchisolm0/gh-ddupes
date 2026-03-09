@@ -6,11 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/blevesearch/bleve/v2"
 	"github.com/blevesearch/bleve/v2/mapping"
+	bleveSearch "github.com/blevesearch/bleve/v2/search"
 	"github.com/blevesearch/bleve/v2/search/query"
 	"github.com/mchisolm0/gh-ddupes/internal/domain"
 )
@@ -33,6 +35,17 @@ var (
 	multiSpaceRegex = regexp.MustCompile(`\s+`)
 	// Tag terms extraction: <think>, </think>, [THINK], etc.
 	tagTermRegex = regexp.MustCompile(`</?(\w+)>|\[(\w+)\]`)
+)
+
+const (
+	titleQueryBoost = 3.0
+	bodyQueryBoost  = 1.0
+	tagQueryBoost   = 2.0
+	labelQueryBoost = 1.5
+
+	textScoreWeight  = 0.7
+	labelScoreWeight = 0.2
+	closedStateBonus = 0.1
 )
 
 // preprocessText cleans text for better duplicate matching
@@ -143,6 +156,11 @@ type Indexer struct {
 	mu        sync.RWMutex
 	docCount  int
 	isOpen    bool
+}
+
+type scoredCandidate struct {
+	issue      domain.Issue
+	finalScore float64
 }
 
 // NewIndex creates a new Bleve-backed keyword index for the given repo.
@@ -327,50 +345,9 @@ func (i *Indexer) FindDuplicates(source domain.Issue, limit int) ([]domain.Dupli
 
 	sourceID := fmt.Sprintf("%d", source.Number)
 
-	// Preprocess title and body for better matching
-	titleText := preprocessText(source.Title)
-	bodyText := preprocessText(source.Body)
-
-	// Extract meaningful terms from tags like <think>, [THINKING], etc.
-	tagTerms := extractTagTerms(source.Title + " " + source.Body)
-
-	// Build queries with proper boosting
-	var queries []query.Query
-
-	// Title query (highest weight - 3x boost)
-	if titleText != "" {
-		titleQuery := bleve.NewMatchQuery(titleText)
-		titleQuery.SetField("title")
-		titleQuery.SetBoost(3.0)
-		queries = append(queries, titleQuery)
-	}
-
-	// Body query (standard weight)
-	if bodyText != "" {
-		bodyQuery := bleve.NewMatchQuery(bodyText)
-		bodyQuery.SetField("body")
-		bodyQuery.SetBoost(1.0)
-		queries = append(queries, bodyQuery)
-	}
-
-	// Tag terms query (high weight - extracted terms like "think", "thinking")
-	if len(tagTerms) > 0 {
-		tagQuery := bleve.NewMatchQuery(strings.Join(tagTerms, " "))
-		tagQuery.SetBoost(2.0)
-		queries = append(queries, tagQuery)
-	}
-
-	// Label query (medium-high weight)
-	if len(source.Labels) > 0 {
-		labelQuery := bleve.NewMatchQuery(strings.Join(source.LabelNames(), " "))
-		labelQuery.SetField("labels")
-		labelQuery.SetBoost(1.5)
-		queries = append(queries, labelQuery)
-	}
-
-	// Combine with disjunction (OR) - scoring rewards multiple field matches
-	if len(queries) == 0 {
-		return nil, fmt.Errorf("no searchable content in source issue")
+	queries, err := buildDuplicateQueries(source)
+	if err != nil {
+		return nil, err
 	}
 	disjunction := bleve.NewDisjunctionQuery(queries...)
 
@@ -383,126 +360,22 @@ func (i *Indexer) FindDuplicates(source domain.Issue, limit int) ([]domain.Dupli
 		return nil, fmt.Errorf("search failed: %w", err)
 	}
 
-	// Collect candidates with enhanced scoring
-	type scoredResult struct {
-		issue      domain.Issue
-		textScore  float64
-		labelScore float64
-		stateBonus float64
-		finalScore float64
-	}
-
-	var candidates []scoredResult
+	var candidates []scoredCandidate
 
 	for _, hit := range results.Hits {
-		// Skip the source issue itself
 		if hit.ID == sourceID {
 			continue
 		}
 
-		// Safely extract fields with type checking
-		number := 0
-		if n, ok := hit.Fields["number"].(float64); ok {
-			number = int(n)
-		}
-
-		title := ""
-		if t, ok := hit.Fields["title"].(string); ok {
-			title = t
-		}
-
-		body := ""
-		if b, ok := hit.Fields["body"].(string); ok {
-			body = b
-		}
-
-		state := ""
-		if s, ok := hit.Fields["state"].(string); ok {
-			state = s
-		}
-
-		issue := domain.Issue{
-			Number: number,
-			Title:  title,
-			Body:   body,
-			State:  state,
-		}
-
-		// Reconstruct labels (note: colors not available from Bleve index)
-		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
-			for _, l := range labels {
-				if labelStr, ok := l.(string); ok {
-					issue.Labels = append(issue.Labels, domain.Label{Name: labelStr})
-				}
-			}
-		}
-
-		// Calculate enhanced scoring
-		textScore := hit.Score
-
-		// Label matching score (hierarchical support)
-		labelScore := labelMatchScore(source.LabelNames(), issue.LabelNames())
-
-		// State bonus: closed issues get boost (likely canonical/resolved references)
-		stateBonus := 0.0
-		if strings.ToLower(state) == "closed" {
-			stateBonus = 0.1 // 10% proportional bonus
-		}
-
-		// Combined score:
-		// - 60% from text similarity (Bleve score)
-		// - 30% from label matching
-		// - 10% state bonus (proportional to text score)
-		finalScore := (textScore * 0.7) + (labelScore * textScore * 0.2) + (stateBonus * textScore)
-
-		candidates = append(candidates, scoredResult{
+		issue := decodeHit(hit)
+		candidates = append(candidates, scoredCandidate{
 			issue:      issue,
-			textScore:  textScore,
-			labelScore: labelScore,
-			stateBonus: stateBonus,
-			finalScore: finalScore,
+			finalScore: scoreCandidate(source, issue, hit.Score),
 		})
 	}
 
-	// Sort by final score (descending)
-	for i := 0; i < len(candidates)-1; i++ {
-		for j := i + 1; j < len(candidates); j++ {
-			if candidates[j].finalScore > candidates[i].finalScore {
-				candidates[i], candidates[j] = candidates[j], candidates[i]
-			}
-		}
-	}
-
-	// Find max score for normalization
-	maxScore := 0.0
-	for _, c := range candidates {
-		if c.finalScore > maxScore {
-			maxScore = c.finalScore
-		}
-	}
-
-	// Build final results
-	var duplicates []domain.DuplicateMatch
-	for _, c := range candidates {
-		// Calculate normalized similarity score (0-100%)
-		similarity := 0.0
-		if maxScore > 0 {
-			similarity = (c.finalScore / maxScore) * 100
-		}
-
-		duplicates = append(duplicates, domain.DuplicateMatch{
-			Issue:      c.issue,
-			Score:      c.finalScore,
-			MatchScore: fmt.Sprintf("%.1f%%", similarity),
-		})
-
-		// Limit results
-		if len(duplicates) >= limit {
-			break
-		}
-	}
-
-	return duplicates, nil
+	sortScoredCandidates(candidates)
+	return normalizeMatches(candidates, limit), nil
 }
 
 // SearchAll returns all indexed issues (for populating the list)
@@ -526,42 +399,7 @@ func (i *Indexer) SearchAll(limit int) ([]domain.Issue, error) {
 
 	var issues []domain.Issue
 	for _, hit := range results.Hits {
-		// Safely extract fields with type checking to avoid panics
-		number := 0
-		if n, ok := hit.Fields["number"].(float64); ok {
-			number = int(n)
-		}
-
-		title := ""
-		if t, ok := hit.Fields["title"].(string); ok {
-			title = t
-		}
-
-		body := ""
-		if b, ok := hit.Fields["body"].(string); ok {
-			body = b
-		}
-
-		state := ""
-		if s, ok := hit.Fields["state"].(string); ok {
-			state = s
-		}
-
-		issue := domain.Issue{
-			Number: number,
-			Title:  title,
-			Body:   body,
-			State:  state,
-		}
-
-		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
-			for _, l := range labels {
-				if labelStr, ok := l.(string); ok {
-					issue.Labels = append(issue.Labels, domain.Label{Name: labelStr})
-				}
-			}
-		}
-		issues = append(issues, issue)
+		issues = append(issues, decodeHit(hit))
 	}
 
 	return issues, nil
@@ -592,42 +430,7 @@ func (i *Indexer) SearchOpenIssues(limit int) ([]domain.Issue, error) {
 
 	var issues []domain.Issue
 	for _, hit := range results.Hits {
-		// Safely extract fields with type checking to avoid panics
-		number := 0
-		if n, ok := hit.Fields["number"].(float64); ok {
-			number = int(n)
-		}
-
-		title := ""
-		if t, ok := hit.Fields["title"].(string); ok {
-			title = t
-		}
-
-		body := ""
-		if b, ok := hit.Fields["body"].(string); ok {
-			body = b
-		}
-
-		state := ""
-		if s, ok := hit.Fields["state"].(string); ok {
-			state = s
-		}
-
-		issue := domain.Issue{
-			Number: number,
-			Title:  title,
-			Body:   body,
-			State:  state,
-		}
-
-		if labels, ok := hit.Fields["labels"].([]interface{}); ok {
-			for _, l := range labels {
-				if labelStr, ok := l.(string); ok {
-					issue.Labels = append(issue.Labels, domain.Label{Name: labelStr})
-				}
-			}
-		}
-		issues = append(issues, issue)
+		issues = append(issues, decodeHit(hit))
 	}
 
 	return issues, nil
@@ -642,6 +445,134 @@ func joinStrings(strs []string, sep string) string {
 		result += sep + strs[idx]
 	}
 	return result
+}
+
+func buildDuplicateQueries(source domain.Issue) ([]query.Query, error) {
+	titleText := preprocessText(source.Title)
+	bodyText := preprocessText(source.Body)
+	tagTerms := extractTagTerms(source.Title + " " + source.Body)
+
+	var queries []query.Query
+
+	if titleText != "" {
+		titleQuery := bleve.NewMatchQuery(titleText)
+		titleQuery.SetField("title")
+		titleQuery.SetBoost(titleQueryBoost)
+		queries = append(queries, titleQuery)
+	}
+
+	if bodyText != "" {
+		bodyQuery := bleve.NewMatchQuery(bodyText)
+		bodyQuery.SetField("body")
+		bodyQuery.SetBoost(bodyQueryBoost)
+		queries = append(queries, bodyQuery)
+	}
+
+	if len(tagTerms) > 0 {
+		tagQuery := bleve.NewMatchQuery(strings.Join(tagTerms, " "))
+		tagQuery.SetBoost(tagQueryBoost)
+		queries = append(queries, tagQuery)
+	}
+
+	if len(source.Labels) > 0 {
+		labelQuery := bleve.NewMatchQuery(strings.Join(source.LabelNames(), " "))
+		labelQuery.SetField("labels")
+		labelQuery.SetBoost(labelQueryBoost)
+		queries = append(queries, labelQuery)
+	}
+
+	if len(queries) == 0 {
+		return nil, fmt.Errorf("no searchable content in source issue")
+	}
+
+	return queries, nil
+}
+
+func decodeHit(hit *bleveSearch.DocumentMatch) domain.Issue {
+	number := 0
+	if n, ok := hit.Fields["number"].(float64); ok {
+		number = int(n)
+	}
+
+	title := ""
+	if t, ok := hit.Fields["title"].(string); ok {
+		title = t
+	}
+
+	body := ""
+	if b, ok := hit.Fields["body"].(string); ok {
+		body = b
+	}
+
+	state := ""
+	if s, ok := hit.Fields["state"].(string); ok {
+		state = s
+	}
+
+	issue := domain.Issue{
+		Number: number,
+		Title:  title,
+		Body:   body,
+		State:  state,
+	}
+
+	if labels, ok := hit.Fields["labels"].([]interface{}); ok {
+		for _, label := range labels {
+			if labelStr, ok := label.(string); ok {
+				issue.Labels = append(issue.Labels, domain.Label{Name: labelStr})
+			}
+		}
+	}
+
+	return issue
+}
+
+func scoreCandidate(source, candidate domain.Issue, textScore float64) float64 {
+	labelScore := labelMatchScore(source.LabelNames(), candidate.LabelNames())
+	stateBonus := 0.0
+	if strings.ToLower(candidate.State) == "closed" {
+		stateBonus = closedStateBonus
+	}
+
+	return (textScore * textScoreWeight) + (labelScore * textScore * labelScoreWeight) + (stateBonus * textScore)
+}
+
+func sortScoredCandidates(candidates []scoredCandidate) {
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].finalScore > candidates[j].finalScore
+	})
+}
+
+func normalizeMatches(candidates []scoredCandidate, limit int) []domain.DuplicateMatch {
+	maxScore := 0.0
+	for _, candidate := range candidates {
+		if candidate.finalScore > maxScore {
+			maxScore = candidate.finalScore
+		}
+	}
+
+	capHint := len(candidates)
+	if limit < capHint {
+		capHint = limit
+	}
+	duplicates := make([]domain.DuplicateMatch, 0, capHint)
+	for _, candidate := range candidates {
+		similarity := 0.0
+		if maxScore > 0 {
+			similarity = (candidate.finalScore / maxScore) * 100
+		}
+
+		duplicates = append(duplicates, domain.DuplicateMatch{
+			Issue:      candidate.issue,
+			Score:      candidate.finalScore,
+			MatchScore: fmt.Sprintf("%.1f%%", similarity),
+		})
+		if len(duplicates) >= limit {
+			break
+		}
+	}
+
+	return duplicates
 }
 
 // Close closes the index
