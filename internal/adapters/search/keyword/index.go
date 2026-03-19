@@ -483,7 +483,7 @@ func buildDuplicateQueries(source domain.Issue) ([]query.Query, error) {
 		queries = append(queries, tagQuery)
 	}
 
-	if len(source.Labels) > 0 && len(queries) == 0 {
+	if len(source.Labels) > 0 {
 		labelQuery := bleve.NewMatchQuery(strings.Join(source.LabelNames(), " "))
 		labelQuery.SetField("label_names")
 		labelQuery.SetBoost(labelQueryBoost)
@@ -518,11 +518,17 @@ func decodeHit(hit *bleveSearch.DocumentMatch) domain.Issue {
 		state = s
 	}
 
+	comments := ""
+	if c, ok := hit.Fields["comments"].(string); ok {
+		comments = c
+	}
+
 	issue := domain.Issue{
-		Number: number,
-		Title:  title,
-		Body:   body,
-		State:  state,
+		Number:   number,
+		Title:    title,
+		Body:     body,
+		State:    state,
+		Comments: comments,
 	}
 
 	appendLabels(&issue, hit.Fields["label_names"])

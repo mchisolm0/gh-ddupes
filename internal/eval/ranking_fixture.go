@@ -42,6 +42,8 @@ type RankingCase struct {
 	NegativeControls []int  `json:"negative_controls,omitempty"`
 }
 
+// LoadRankingFixture reads a ranking fixture, applies defaults via Normalize,
+// and validates the normalized result before returning it.
 func LoadRankingFixture(path string) (*RankingFixture, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -53,6 +55,7 @@ func LoadRankingFixture(path string) (*RankingFixture, error) {
 		return nil, fmt.Errorf("parsing ranking fixture: %w", err)
 	}
 
+	fixture.Normalize()
 	if err := ValidateRankingFixture(&fixture); err != nil {
 		return nil, err
 	}
@@ -60,8 +63,12 @@ func LoadRankingFixture(path string) (*RankingFixture, error) {
 	return &fixture, nil
 }
 
+// SaveRankingFixture normalizes and validates a cloned fixture before writing
+// it, leaving the caller's input unmodified.
 func SaveRankingFixture(path string, fixture *RankingFixture) error {
-	if err := ValidateRankingFixture(fixture); err != nil {
+	normalized := fixture.clone()
+	normalized.Normalize()
+	if err := ValidateRankingFixture(normalized); err != nil {
 		return err
 	}
 
@@ -69,7 +76,7 @@ func SaveRankingFixture(path string, fixture *RankingFixture) error {
 		return fmt.Errorf("creating ranking fixture directory: %w", err)
 	}
 
-	data, err := json.MarshalIndent(fixture, "", "  ")
+	data, err := json.MarshalIndent(normalized, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encoding ranking fixture: %w", err)
 	}
@@ -81,6 +88,9 @@ func SaveRankingFixture(path string, fixture *RankingFixture) error {
 	return nil
 }
 
+// ValidateRankingFixture checks that a ranking fixture is well-formed without
+// mutating it. Call Normalize before validation to apply defaults such as
+// DefaultMaxRank.
 func ValidateRankingFixture(fixture *RankingFixture) error {
 	if fixture == nil {
 		return fmt.Errorf("ranking fixture is nil")
@@ -106,7 +116,7 @@ func ValidateRankingFixture(fixture *RankingFixture) error {
 	for idx := range fixture.Cases {
 		current := &fixture.Cases[idx]
 		if current.MaxRank <= 0 {
-			current.MaxRank = DefaultMaxRank
+			return fmt.Errorf("ranking case %q must include a positive MaxRank; call Normalize() to apply DefaultMaxRank", current.Name)
 		}
 		if current.SourceNumber <= 0 || current.ExpectedNumber <= 0 {
 			return fmt.Errorf("ranking case %q must include source and expected issue numbers", current.Name)
@@ -167,13 +177,43 @@ func (f *RankingFixture) IssueByNumber(number int) (domain.Issue, bool) {
 	return domain.Issue{}, false
 }
 
+// Normalize applies default values and canonical ordering to ranking fixture
+// cases before validation or serialization.
 func (f *RankingFixture) Normalize() {
+	if f == nil {
+		return
+	}
+
 	for idx := range f.Cases {
 		if f.Cases[idx].MaxRank <= 0 {
 			f.Cases[idx].MaxRank = DefaultMaxRank
 		}
 		slices.Sort(f.Cases[idx].NegativeControls)
 	}
+}
+
+func (f *RankingFixture) clone() *RankingFixture {
+	if f == nil {
+		return nil
+	}
+
+	cloned := &RankingFixture{
+		Repo: f.Repo,
+	}
+	cloned.Issues = make([]IssueRecord, len(f.Issues))
+	for idx, issue := range f.Issues {
+		copyIssue := issue
+		copyIssue.Labels = append([]string(nil), issue.Labels...)
+		cloned.Issues[idx] = copyIssue
+	}
+	cloned.Cases = make([]RankingCase, len(f.Cases))
+	for idx, current := range f.Cases {
+		copyCase := current
+		copyCase.NegativeControls = append([]int(nil), current.NegativeControls...)
+		cloned.Cases[idx] = copyCase
+	}
+
+	return cloned
 }
 
 func (r IssueRecord) toDomainIssue() domain.Issue {
