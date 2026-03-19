@@ -17,7 +17,7 @@ const CacheDir = "gh-ddupes"
 
 // CacheVersion is used to invalidate cache when the schema changes
 // Increment this when the cache schema changes to force a rebuild
-const CacheVersion = 4
+const CacheVersion = 5
 
 // Bucket names
 var (

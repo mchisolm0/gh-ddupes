@@ -476,11 +476,42 @@ func TestFindDuplicatesPrefersLabelMatchOnSimilarText(t *testing.T) {
 	}
 }
 
-func TestFindDuplicatesNormalizesScoresMonotonically(t *testing.T) {
-	source := testIssue(1, "assistant output panel flickers", "assistant output panel flickers", "open", "area:tui")
-	labelMatch := testIssue(2, "assistant output panel flickers", "assistant output panel flickers", "closed", "area:tui")
-	nonMatch := testIssue(3, "assistant output panel flickers", "assistant output panel flickers", "open", "platform:macos")
+func TestFindDuplicatesUsesLabelNamesWhenTextEmpty(t *testing.T) {
+	source := testIssue(1, "", "", "open", "area:tui")
+	labelMatch := testIssue(2, "", "", "open", "area:tui")
+	nonMatch := testIssue(3, "", "", "open", "platform:macos")
 	index := newTestIndexer(t, source, labelMatch, nonMatch)
+
+	results, err := index.FindDuplicates(source, 5)
+	if err != nil {
+		t.Fatalf("FindDuplicates() error = %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatal("expected at least one label-based duplicate result")
+	}
+	if results[0].Issue.Number != labelMatch.Number {
+		t.Fatalf("top result issue #%d, want label-matching issue #%d", results[0].Issue.Number, labelMatch.Number)
+	}
+}
+
+func TestScoreCandidatePrefersLabelMatchAtEqualTextScore(t *testing.T) {
+	source := testIssue(1, "assistant output panel flickers", "assistant output panel flickers", "open", "area:tui")
+	labelMatch := testIssue(2, "assistant output panel flickers", "assistant output panel flickers", "open", "area:tui")
+	nonMatch := testIssue(3, "assistant output panel flickers", "assistant output panel flickers", "open", "platform:macos")
+
+	labelMatchScore := scoreCandidate(source, labelMatch, 10)
+	nonMatchScore := scoreCandidate(source, nonMatch, 10)
+
+	if labelMatchScore <= nonMatchScore {
+		t.Fatalf("label-matching candidate score = %f, want > non-matching score %f", labelMatchScore, nonMatchScore)
+	}
+}
+
+func TestFindDuplicatesNormalizesScoresMonotonically(t *testing.T) {
+	source := testIssue(1, "agent terminal resize loses output", "agent terminal resize loses output", "open")
+	closedMatch := testIssue(2, "agent terminal resize loses output", "agent terminal resize loses output", "closed")
+	openMatch := testIssue(3, "agent terminal resize loses output", "agent terminal resize loses output", "open")
+	index := newTestIndexer(t, source, closedMatch, openMatch)
 
 	results, err := index.FindDuplicates(source, 2)
 	if err != nil {

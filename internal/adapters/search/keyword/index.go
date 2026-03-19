@@ -163,6 +163,15 @@ type scoredCandidate struct {
 	finalScore float64
 }
 
+type indexedIssue struct {
+	Number     int      `json:"number"`
+	Title      string   `json:"title"`
+	Body       string   `json:"body"`
+	LabelNames []string `json:"label_names"`
+	State      string   `json:"state"`
+	Comments   string   `json:"comments"`
+}
+
 // NewIndex creates a new Bleve-backed keyword index for the given repo.
 func NewIndex(owner, repo, indexPath string) (*Indexer, error) {
 	// Ensure parent directory exists
@@ -217,10 +226,10 @@ func CreateIndexMapping() mapping.IndexMapping {
 	titleField.Analyzer = "standard"
 	issueMapping.AddFieldMappingsAt("title", titleField)
 
-	// Labels: medium boost
+	// Label names: medium boost
 	labelsField := bleve.NewTextFieldMapping()
 	labelsField.Analyzer = "standard"
-	issueMapping.AddFieldMappingsAt("labels", labelsField)
+	issueMapping.AddFieldMappingsAt("label_names", labelsField)
 
 	// Body & Comments: standard full-text
 	bodyField := bleve.NewTextFieldMapping()
@@ -255,7 +264,7 @@ func (i *Indexer) Index(issues []domain.Issue) error {
 
 	for _, issue := range issues {
 		docID := fmt.Sprintf("%d", issue.Number)
-		if err := batch.Index(docID, issue); err != nil {
+		if err := batch.Index(docID, newIndexedIssue(issue)); err != nil {
 			return fmt.Errorf("indexing issue #%d: %w", issue.Number, err)
 		}
 		batchSize++
@@ -292,7 +301,7 @@ func (i *Indexer) IndexSingle(issue domain.Issue) error {
 	}
 
 	docID := fmt.Sprintf("%d", issue.Number)
-	if err := i.index.Index(docID, issue); err != nil {
+	if err := i.index.Index(docID, newIndexedIssue(issue)); err != nil {
 		return fmt.Errorf("indexing issue #%d: %w", issue.Number, err)
 	}
 
@@ -312,7 +321,7 @@ func (i *Indexer) UpdateSingle(issue domain.Issue) error {
 	docID := fmt.Sprintf("%d", issue.Number)
 	batch := i.index.NewBatch()
 	batch.Delete(docID) // Remove old version
-	if err := batch.Index(docID, issue); err != nil {
+	if err := batch.Index(docID, newIndexedIssue(issue)); err != nil {
 		return fmt.Errorf("updating issue #%d: %w", issue.Number, err)
 	}
 	if err := i.index.Batch(batch); err != nil {
@@ -474,9 +483,9 @@ func buildDuplicateQueries(source domain.Issue) ([]query.Query, error) {
 		queries = append(queries, tagQuery)
 	}
 
-	if len(source.Labels) > 0 {
+	if len(source.Labels) > 0 && len(queries) == 0 {
 		labelQuery := bleve.NewMatchQuery(strings.Join(source.LabelNames(), " "))
-		labelQuery.SetField("labels")
+		labelQuery.SetField("label_names")
 		labelQuery.SetBoost(labelQueryBoost)
 		queries = append(queries, labelQuery)
 	}
@@ -516,13 +525,7 @@ func decodeHit(hit *bleveSearch.DocumentMatch) domain.Issue {
 		State:  state,
 	}
 
-	if labels, ok := hit.Fields["labels"].([]interface{}); ok {
-		for _, label := range labels {
-			if labelStr, ok := label.(string); ok {
-				issue.Labels = append(issue.Labels, domain.Label{Name: labelStr})
-			}
-		}
-	}
+	appendLabels(&issue, hit.Fields["label_names"])
 
 	return issue
 }
@@ -573,6 +576,34 @@ func normalizeMatches(candidates []scoredCandidate, limit int) []domain.Duplicat
 	}
 
 	return duplicates
+}
+
+func appendLabels(issue *domain.Issue, raw any) {
+	switch labels := raw.(type) {
+	case string:
+		issue.Labels = append(issue.Labels, domain.Label{Name: labels})
+	case []string:
+		for _, label := range labels {
+			issue.Labels = append(issue.Labels, domain.Label{Name: label})
+		}
+	case []interface{}:
+		for _, label := range labels {
+			if labelStr, ok := label.(string); ok {
+				issue.Labels = append(issue.Labels, domain.Label{Name: labelStr})
+			}
+		}
+	}
+}
+
+func newIndexedIssue(issue domain.Issue) indexedIssue {
+	return indexedIssue{
+		Number:     issue.Number,
+		Title:      issue.Title,
+		Body:       issue.Body,
+		LabelNames: issue.LabelNames(),
+		State:      issue.State,
+		Comments:   issue.Comments,
+	}
 }
 
 // Close closes the index
